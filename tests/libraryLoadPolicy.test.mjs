@@ -5,7 +5,11 @@ import {
   buildLibraryPageRequest,
   hasMoreLibraryPages,
   LIBRARY_PAGE_SIZE,
+  libraryItemKey,
+  libraryMergeStateFor,
+  MAX_AUTO_LOAD_PAGES,
   mergeLibraryPage,
+  mergeLibraryPageIncremental,
   shouldAutoLoadNextLibraryPage,
 } from "../src/utils/libraryLoadPolicy.ts";
 
@@ -57,4 +61,47 @@ test("shouldAutoLoadNextLibraryPage keeps full-library loading moving after a fu
     shouldAutoLoadNextLibraryPage(Array.from({ length: 120 })),
     false,
   );
+});
+
+test("libraryItemKey prefers the id and falls back to the file path", () => {
+  assert.equal(libraryItemKey({ id: 7, file_path: "E:\\Movies\\A.mkv" }), "id:7");
+  assert.equal(
+    libraryItemKey({ file_path: "E:\\Movies\\B.mkv" }),
+    "path:E:\\Movies\\B.mkv",
+  );
+  assert.equal(libraryItemKey({}), "path:");
+});
+
+test("mergeLibraryPageIncremental only scans the incoming page", () => {
+  const first = [
+    { id: 1, file_path: "E:\\Movies\\A.mkv", title: "A" },
+    { id: 2, file_path: "E:\\Movies\\B.mkv", title: "B" },
+  ];
+  const seen = libraryMergeStateFor(first);
+  const fresh = mergeLibraryPageIncremental(
+    [
+      { id: 2, file_path: "E:\\Movies\\B.mkv", title: "B duplicate" },
+      { id: 3, file_path: "E:\\Movies\\C.mkv", title: "C" },
+      { file_path: "E:\\Movies\\D.mkv", title: "D" },
+      { file_path: "E:\\Movies\\D.mkv", title: "D duplicate" },
+    ],
+    seen,
+  );
+  assert.deepEqual(
+    fresh.map((item) => item.title),
+    ["C", "D"],
+  );
+  // The shared set now covers everything seen, so a repeat page is empty.
+  assert.deepEqual(
+    mergeLibraryPageIncremental(
+      [{ id: 3, file_path: "E:\\Movies\\C.mkv", title: "C" }],
+      seen,
+    ),
+    [],
+  );
+  assert.equal(seen.size, 4);
+});
+
+test("auto-load is capped so opening the library stops after a few pages", () => {
+  assert.equal(MAX_AUTO_LOAD_PAGES, 2);
 });

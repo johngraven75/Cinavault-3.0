@@ -166,6 +166,7 @@ pub fn run() {
             db::get_all_settings,
             db::get_setting,
             db::set_setting,
+            db::set_settings,
             db::get_feature_settings,
             db::set_feature_setting,
             db::create_remote_access_user,
@@ -178,6 +179,7 @@ pub fn run() {
             db::get_media_items,
             db::get_media_item,
             get_poster_data_url,
+            get_poster_data_urls,
             db::add_media_item,
             db::update_media_item,
             db::delete_media_item,
@@ -325,31 +327,9 @@ fn get_system_info() -> serde_json::Value {
     })
 }
 
-#[tauri::command]
-fn get_poster_data_url(state: tauri::State<AppState>, path: String) -> Result<String, String> {
+fn poster_data_url_for_path(path: &str) -> Result<String, String> {
     const MAX_POSTER_BYTES: u64 = 25 * 1024 * 1024;
-    let requested = path.trim();
-    if requested.is_empty() || requested.starts_with("http://") || requested.starts_with("https://")
-    {
-        return Err("A local poster path is required".to_string());
-    }
-
-    let authorized = {
-        let db = state.db.lock().map_err(|error| error.to_string())?;
-        db.conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = ?1 OR backdrop_path = ?1)",
-                rusqlite::params![requested],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| error.to_string())?
-            == 1
-    };
-    if !authorized {
-        return Err("Poster is not attached to a library item".to_string());
-    }
-
-    let candidate = std::path::Path::new(requested);
+    let candidate = std::path::Path::new(path);
     let metadata =
         std::fs::metadata(candidate).map_err(|error| format!("Poster unavailable: {error}"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_POSTER_BYTES {
@@ -371,6 +351,92 @@ fn get_poster_data_url(state: tauri::State<AppState>, path: String) -> Result<St
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     ))
+}
+
+#[tauri::command]
+fn get_poster_data_url(state: tauri::State<AppState>, path: String) -> Result<String, String> {
+    let requested = path.trim();
+    if requested.is_empty() || requested.starts_with("http://") || requested.starts_with("https://")
+    {
+        return Err("A local poster path is required".to_string());
+    }
+
+    let authorized = {
+        let db = state.db.lock().map_err(|error| error.to_string())?;
+        db.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = ?1 OR backdrop_path = ?1)",
+                rusqlite::params![requested],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| error.to_string())?
+            == 1
+    };
+    if !authorized {
+        return Err("Poster is not attached to a library item".to_string());
+    }
+
+    poster_data_url_for_path(requested)
+}
+
+/// Batch poster resolution: one IPC round trip and one DB lock for a whole
+/// visible window of posters, instead of one `get_poster_data_url` call per
+/// card. Paths that are remote, unauthorized, missing, or oversized are
+/// omitted from the returned map; callers fall back to the placeholder.
+#[tauri::command]
+fn get_poster_data_urls(
+    state: tauri::State<AppState>,
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty()
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || !seen.insert(trimmed.clone())
+        {
+            continue;
+        }
+        unique.push(trimmed);
+    }
+    // One batched authorization lookup for the whole request.
+    let authorized: std::collections::HashSet<String> = {
+        let db = state.db.lock().map_err(|error| error.to_string())?;
+        if unique.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            let placeholders = unique.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT DISTINCT poster_path FROM media_items WHERE poster_path IN ({placeholders}) \
+                 UNION SELECT DISTINCT backdrop_path FROM media_items WHERE backdrop_path IN ({placeholders})"
+            );
+            let mut statement = db.conn.prepare(&sql).map_err(|error| error.to_string())?;
+            // The statement has two IN lists (poster_path, backdrop_path),
+            // so the path list is bound twice.
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(unique.iter().chain(unique.iter())),
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| error.to_string())?;
+            rows.filter_map(Result::ok)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .collect()
+        }
+    };
+    let mut results = std::collections::HashMap::new();
+    for path in unique {
+        if !authorized.contains(&path) {
+            continue;
+        }
+        if let Ok(data_url) = poster_data_url_for_path(&path) {
+            results.insert(path, data_url);
+        }
+    }
+    Ok(results)
 }
 
 #[tauri::command]

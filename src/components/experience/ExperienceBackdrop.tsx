@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { motion, useMotionValue, useSpring, useTransform } from "framer-motion";
+import { useAppStore } from "../../store/appStore";
 
 const PARTICLES = Array.from({ length: 28 }, (_, index) => ({
   id: index,
@@ -11,6 +12,10 @@ const PARTICLES = Array.from({ length: 28 }, (_, index) => ({
 }));
 
 export default function ExperienceBackdrop() {
+  const motionEnabled =
+    useAppStore((state) => state.settings.motion_enabled) !== "false";
+  const particlesEnabled =
+    useAppStore((state) => state.settings.particle_effects) !== "false";
   const pointerX = useMotionValue(0.5);
   const pointerY = useMotionValue(0.5);
   const smoothX = useSpring(pointerX, { stiffness: 42, damping: 18 });
@@ -37,6 +42,21 @@ export default function ExperienceBackdrop() {
       window.removeEventListener("pointermove", handlePointer);
     };
   }, [pointerX, pointerY]);
+
+  // The aurora drift, orbit animation, scan beam, and particle field are
+  // gated on the user's motion/particle settings and on
+  // prefers-reduced-motion. When off, only the static layers render.
+  const effectsEnabled = motionEnabled && particlesEnabled && !reducedMotion;
+  if (!effectsEnabled) {
+    return (
+      <div className="cv-experience-backdrop" aria-hidden="true">
+        <div className="cv-deep-space" />
+        <div className="cv-data-grid" />
+        <div className="cv-horizon-line" />
+        <div className="cv-film-grain" />
+      </div>
+    );
+  }
 
   return (
     <div className="cv-experience-backdrop" aria-hidden="true">

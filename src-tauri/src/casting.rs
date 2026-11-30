@@ -322,7 +322,10 @@ async fn start_airplay(session: &CastingSession) -> Result<(), String> {
         session.media_url,
         session.current_time.unwrap_or(0.0)
     );
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| error.to_string())?
         .post(endpoint)
         .header("Content-Type", "text/parameters")
         .body(body)

@@ -136,15 +136,35 @@ function installNavigationWatchdog(): void {
     });
 }
 
+function setSplashProgress(progress: number, status: string): void {
+  const bar = document.getElementById("splash-bar");
+  const label = document.getElementById("splash-status");
+  if (bar) bar.style.width = `${Math.max(0, Math.min(100, progress))}%`;
+  if (label) label.textContent = status;
+}
+
+// Startup stages report real progress (dispatched from App during
+// initialization) instead of leaving the splash bar stuck at 0%.
+window.addEventListener("cinavault:splash-progress", (event: Event) => {
+  const detail = (event as CustomEvent<{ progress?: number; status?: string }>)
+    .detail;
+  if (typeof detail?.progress === "number" || typeof detail?.status === "string") {
+    setSplashProgress(detail.progress ?? 50, detail.status ?? "Loading…");
+  }
+});
+
 root.render(<StartupViewport />);
+setSplashProgress(15, "Loading interface…");
 
 void import("./App")
   .then(({ default: App }) => {
+    setSplashProgress(85, "Starting application…");
     root.render(
       <RuntimeErrorBoundary scope="desktop-application-shell">
         <App />
       </RuntimeErrorBoundary>,
     );
+    setSplashProgress(100, "Ready");
     document.getElementById("splash")?.remove();
     installNavigationWatchdog();
   })

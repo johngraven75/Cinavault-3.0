@@ -1,4 +1,5 @@
-import React, { useRef, useEffect } from "react";
+import React, { useRef, useEffect, useState } from "react";
+import { useAppStore } from "../../store/appStore";
 
 interface Props {
   className?: string;
@@ -97,8 +98,26 @@ export default function MeteorShower({
   meteorCount = 18,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const motionEnabled =
+    useAppStore((state) => state.settings.motion_enabled) !== "false";
+  const particlesEnabled =
+    useAppStore((state) => state.settings.particle_effects) !== "false";
+  const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const updatePreference = () => setReducedMotion(query.matches);
+    updatePreference();
+    query.addEventListener("change", updatePreference);
+    return () => query.removeEventListener("change", updatePreference);
+  }, []);
+
+  // The always-on rAF loop is gated on the user's motion/particle settings
+  // and on prefers-reduced-motion; when off, no canvas work runs at all.
+  const effectsEnabled = motionEnabled && particlesEnabled && !reducedMotion;
+
+  useEffect(() => {
+    if (!effectsEnabled) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -351,7 +370,14 @@ export default function MeteorShower({
       ctx.fill();
     };
 
+    let paused = false;
     const draw = () => {
+      // Pause the loop while the tab is hidden instead of burning frames
+      // nobody sees; the visibility handler resumes it.
+      if (document.hidden) {
+        paused = true;
+        return;
+      }
       frame += 1;
       drawSky();
       for (const comet of comets) drawComet(comet);
@@ -359,13 +385,24 @@ export default function MeteorShower({
       animId = requestAnimationFrame(draw);
     };
 
+    const handleVisibility = () => {
+      if (!document.hidden && paused) {
+        paused = false;
+        animId = requestAnimationFrame(draw);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
     draw();
 
     return () => {
       cancelAnimationFrame(animId);
+      document.removeEventListener("visibilitychange", handleVisibility);
       observer.disconnect();
     };
-  }, [meteorCount]);
+  }, [meteorCount, effectsEnabled]);
+
+  if (!effectsEnabled) return null;
 
   return (
     <canvas
