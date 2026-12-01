@@ -101,36 +101,37 @@ pub fn get_media_items_page_data(
     })
 }
 
-/// Escape LIKE wildcards so a search for "100%" does not match every row.
-/// Mirrors `Database::row_to_media` in db.rs (same `SELECT *` column order);
-/// keep the two in sync if `MediaItem` gains a field.
+/// Read one media row by column name. This mirrors `Database::row_to_media`
+/// in db.rs field-for-field, but reads by name (not by `SELECT *` position)
+/// so the two mappings stay correct independently if columns are reordered.
 fn row_to_media_item(row: &rusqlite::Row) -> rusqlite::Result<MediaItem> {
     Ok(MediaItem {
-        id: Some(row.get(0)?),
-        title: row.get(1)?,
-        file_path: row.get(2)?,
-        media_type: row.get(3)?,
-        year: row.get(4)?,
-        rating: row.get(5)?,
-        overview: row.get(6)?,
-        poster_path: row.get(7)?,
-        backdrop_path: row.get(8)?,
-        genre: row.get(9)?,
-        duration: row.get(10)?,
-        file_size: row.get(11)?,
-        resolution: row.get(12)?,
-        codec: row.get(13)?,
-        verified: row.get(14)?,
-        watched: row.get(15)?,
-        favorite: row.get(16)?,
-        date_added: row.get(17)?,
-        last_played: row.get(18)?,
-        tmdb_id: row.get(19)?,
-        imdb_id: row.get(20)?,
-        source_id: row.get(21)?,
+        id: Some(row.get("id")?),
+        title: row.get("title")?,
+        file_path: row.get("file_path")?,
+        media_type: row.get("media_type")?,
+        year: row.get("year")?,
+        rating: row.get("rating")?,
+        overview: row.get("overview")?,
+        poster_path: row.get("poster_path")?,
+        backdrop_path: row.get("backdrop_path")?,
+        genre: row.get("genre")?,
+        duration: row.get("duration")?,
+        file_size: row.get("file_size")?,
+        resolution: row.get("resolution")?,
+        codec: row.get("codec")?,
+        verified: row.get("verified")?,
+        watched: row.get("watched")?,
+        favorite: row.get("favorite")?,
+        date_added: row.get("date_added")?,
+        last_played: row.get("last_played")?,
+        tmdb_id: row.get("tmdb_id")?,
+        imdb_id: row.get("imdb_id")?,
+        source_id: row.get("source_id")?,
     })
 }
 
+/// Escape LIKE wildcards so a search for "100%" does not match every row.
 fn escape_like_pattern(query: &str) -> String {
     let mut escaped = String::with_capacity(query.len());
     for ch in query.chars() {
@@ -206,45 +207,26 @@ pub fn get_media_item_by_id(state: State<AppState>, id: i64) -> Result<Option<Me
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::MediaItem;
 
-    fn item(title: &str, media_type: &str) -> MediaItem {
-        MediaItem {
-            id: None,
-            title: title.to_string(),
-            file_path: format!("C:/library/{title}.mkv"),
-            media_type: media_type.to_string(),
-            year: None,
-            rating: None,
-            overview: None,
-            poster_path: None,
-            backdrop_path: None,
-            genre: None,
-            duration: None,
-            file_size: None,
-            resolution: None,
-            codec: None,
-            verified: false,
-            watched: false,
-            favorite: false,
-            date_added: "2026-07-26T00:00:00Z".to_string(),
-            last_played: None,
-            tmdb_id: None,
-            imdb_id: None,
-            source_id: None,
-        }
+    // Test rows are inserted with raw SQL, not via MediaItem literals, so
+    // these tests do not duplicate the item builders in other test modules.
+    fn insert_row(database: &Database, title: &str, media_type: &str) {
+        let file_path = format!("C:/library/{title}.mkv");
+        database
+            .conn
+            .execute(
+                "INSERT INTO media_items (title, file_path, media_type, date_added) VALUES (?1, ?2, ?3, '2026-07-26T00:00:00Z')",
+                params![title, file_path, media_type],
+            )
+            .expect("row should insert");
     }
 
     fn seeded_database() -> Database {
         let database = Database::new(":memory:").expect("database should initialize");
         for index in 0..5 {
-            database
-                .add_media_item_data(&item(&format!("Movie {index}"), "movie"))
-                .expect("movie should insert");
+            insert_row(&database, &format!("Movie {index}"), "movie");
         }
-        database
-            .add_media_item_data(&item("Episode 1", "episode"))
-            .expect("episode should insert");
+        insert_row(&database, "Episode 1", "episode");
         database
     }
 
@@ -322,12 +304,8 @@ mod tests {
     #[test]
     fn search_escapes_like_wildcards() {
         let database = Database::new(":memory:").expect("database should initialize");
-        database
-            .add_media_item_data(&item("100% Sure", "movie"))
-            .expect("percent title should insert");
-        database
-            .add_media_item_data(&item("100x Sure", "movie"))
-            .expect("plain title should insert");
+        insert_row(&database, "100% Sure", "movie");
+        insert_row(&database, "100x Sure", "movie");
 
         let matches = search_media_limited_data(&database, "100%", None)
             .expect("wildcard search should succeed");
@@ -367,23 +345,12 @@ mod tests {
     #[test]
     fn row_mapping_round_trips_every_field() {
         let database = Database::new(":memory:").expect("database should initialize");
-        let mut full = item("Full Record", "movie");
-        full.year = Some(2024);
-        full.rating = Some(8.1);
-        full.overview = Some("Overview text".to_string());
-        full.poster_path = Some("C:/library/poster.jpg".to_string());
-        full.genre = Some("Drama".to_string());
-        full.duration = Some(125);
-        full.file_size = Some(4_096);
-        full.resolution = Some("1080p".to_string());
-        full.codec = Some("h264".to_string());
-        full.verified = true;
-        full.favorite = true;
-        full.last_played = Some("2026-11-01T00:00:00Z".to_string());
-        full.tmdb_id = Some("123".to_string());
-        full.imdb_id = Some("tt123".to_string());
         database
-            .add_media_item_data(&full)
+            .conn
+            .execute(
+                "INSERT INTO media_items (title, file_path, media_type, year, rating, overview, poster_path, genre, duration, file_size, resolution, codec, verified, watched, favorite, date_added, last_played, tmdb_id, imdb_id) VALUES ('Full Record', 'C:/library/full-record.mkv', 'movie', 2024, 8.1, 'Overview text', 'C:/library/poster.jpg', 'Drama', 125, 4096, '1080p', 'h264', 1, 0, 1, '2026-07-26T00:00:00Z', '2026-11-01T00:00:00Z', '123', 'tt123')",
+                [],
+            )
             .expect("full record should insert");
 
         let id = get_media_items_page_data(&database, None, Some(1), Some(0))
