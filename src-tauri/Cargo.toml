@@ -46,7 +46,13 @@ env_logger = "0.11"
 open = "5"
 log = "0.4"
 base64 = "0.23"
+# Native CastV2 bridge (castv2.rs): blocking rustls TLS to Chromecast port
+# 8009. Pinned to the versions already in Cargo.lock (rustls 0.23.43,
+# rustls-pki-types 1.15.1) so the lock does not move.
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.15.1"
 
 # Backport RUSTSEC-2024-0429 / GHSA-wrw7-89jp-8q8g without a breaking GTK-rs upgrade.
 [patch.crates-io]
 glib = { path = "vendor/glib-0.18.5" }
+

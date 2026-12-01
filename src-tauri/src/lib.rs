@@ -7,6 +7,7 @@ mod ai_automation;
 mod atomic_file;
 mod build_identity;
 mod casting;
+mod castv2;
 mod chapters;
 mod cloud_storage;
 mod db;
