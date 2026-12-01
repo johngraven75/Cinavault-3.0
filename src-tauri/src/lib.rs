@@ -60,11 +60,18 @@ use base64::Engine;
 use db::Database;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Instant;
 use tauri::Manager;
 
 pub struct AppState {
     pub db: Mutex<Database>,
     pub app_data_dir: PathBuf,
+}
+
+/// Log how long startup has taken so far, so a slow first launch can be
+/// attributed to a stage from the log alone.
+fn log_startup_stage(elapsed: std::time::Duration, stage: &str) {
+    log::info!("startup: {stage} ({elapsed:?} after launch)");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -79,6 +86,7 @@ pub fn run() {
         .plugin(tauri_plugin_os::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
+            let setup_started = Instant::now();
             let app_dir = app.path().app_data_dir().expect("Failed to get app data dir");
             std::fs::create_dir_all(&app_dir).ok();
             std::fs::create_dir_all(app_dir.join("artwork")).ok();
@@ -87,10 +95,12 @@ pub fn run() {
             for dir in &plugin_dirs {
                 std::fs::create_dir_all(app_dir.join("plugins").join(dir)).ok();
             }
+            log_startup_stage(setup_started.elapsed(), "app directories ready");
 
             let db_path = app_dir.join("cinavault.db");
             let database = Database::new(db_path.to_str().unwrap())
                 .expect("Failed to initialize database");
+            log_startup_stage(setup_started.elapsed(), "database opened");
 
             // Recover the persistent Hugging Face credential on every launch if the DB
             // copy is missing. This keeps upgrades/reinstalls stable without embedding a
@@ -126,6 +136,10 @@ pub fn run() {
                     }
                 }
             }
+            log_startup_stage(
+                setup_started.elapsed(),
+                "hugging-face credential restore checked",
+            );
 
             // Initialize the full metadata-provider catalog on every launch. Existing
             // database credentials are retained, supported environment credentials are
@@ -134,6 +148,10 @@ pub fn run() {
                 Ok(status) => log::info!("Metadata providers initialized at startup: {status}"),
                 Err(error) => log::warn!("Metadata provider startup initialization failed: {error}"),
             }
+            log_startup_stage(
+                setup_started.elapsed(),
+                "metadata providers initialized",
+            );
 
             let resource_dir = app.path().resource_dir().unwrap_or_else(|_| app_dir.clone());
             remote_connectivity::configure(
@@ -142,10 +160,22 @@ pub fn run() {
                     .join("cloudflared")
                     .join("cloudflared.exe"),
             );
+            log_startup_stage(
+                setup_started.elapsed(),
+                "remote connectivity configured",
+            );
 
-            // Permanent media tools are a startup dependency. Verify and automatically
-            // repair yt-dlp/FFmpeg/FFprobe/MediaInfo/MKVToolNix before the UI is ready.
-            match media_tools::ensure_media_tools() {
+            // Permanent media tools are a startup dependency, but installing
+            // them (winget) can take minutes on a first launch, and setup
+            // blocks the window. Run the repair on a background thread after
+            // setup returns so the window shows first; the frontend probes
+            // readiness with the fast `get_media_tools_status` command and
+            // can trigger a repair on demand via `ensure_media_tools`.
+            log_startup_stage(
+                setup_started.elapsed(),
+                "media-tools repair deferred to a background thread",
+            );
+            std::thread::spawn(|| match media_tools::ensure_media_tools() {
                 Ok(status) => {
                     if status.get("ready").and_then(|value| value.as_bool()).unwrap_or(false) {
                         log::info!("Permanent media tools are ready at launch");
@@ -154,13 +184,17 @@ pub fn run() {
                     }
                 }
                 Err(error) => log::warn!("Permanent media tools startup repair failed: {error}"),
-            }
+            });
 
             app.manage(AppState {
                 db: Mutex::new(database),
                 app_data_dir: app_dir,
             });
-            log::info!("{} initialized successfully", build_identity::current().display_name);
+            log::info!(
+                "{} initialized successfully ({:?} after launch)",
+                build_identity::current().display_name,
+                setup_started.elapsed()
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
