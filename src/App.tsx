@@ -284,9 +284,20 @@ export default function App(): JSX.Element {
     let cancelled = false;
 
     const initializeApplication = async () => {
+      const startupStarted = performance.now();
+      const reportStartupStage = (stage: string) => {
+        const elapsedMs = Math.round(performance.now() - startupStarted);
+        console.info(`[startup] ${stage} (${elapsedMs}ms)`);
+        window.dispatchEvent(
+          new CustomEvent("cinavault:startup-progress", {
+            detail: { stage, elapsedMs },
+          }),
+        );
+      };
+
       try {
-        restorePersistedState(readLocalPersistedState());
         const localState = readLocalPersistedState();
+        restorePersistedState(localState);
         let persistedState = localState;
         try {
           const backendState =
@@ -298,26 +309,46 @@ export default function App(): JSX.Element {
 
         restorePersistedState(persistedState);
         hasRestoredSettings.current = true;
+        reportStartupStage("settings-restored");
         if (cancelled) return;
 
-        await pluginEngine.initialize();
-        const mediaTools = await ensurePermanentMediaPluginsAtStartup();
-        if (!mediaTools.ready) {
-          const missing = mediaTools.tools
-            .filter((tool) => !tool.installed)
-            .map((tool) => tool.id)
-            .join(", ");
-          addStatusMessage(
-            `Automatic media-tool setup needs attention: ${missing || "unknown tools"}`,
-          );
-        } else {
-          addStatusMessage(
-            "FFmpeg, FFprobe, yt-dlp, MediaInfo, and MKVToolNix loaded",
-          );
-        }
-
+        // The window title goes first: plugin init and the media-tool
+        // probe run after it, in parallel, so the shell is usable while
+        // they finish.
         const appWindow = getCurrentWindow();
         await appWindow.setTitle(WINDOW_TITLE);
+        reportStartupStage("window-ready");
+
+        const pluginInit = pluginEngine
+          .initialize()
+          .then(() => reportStartupStage("plugins-ready"))
+          .catch((error: unknown) => {
+            console.warn("Plugin initialization failed:", error);
+            addStatusMessage("Plugin initialization failed");
+          });
+        const mediaToolsCheck = ensurePermanentMediaPluginsAtStartup()
+          .then((mediaTools) => {
+            if (!mediaTools.ready) {
+              const missing = mediaTools.tools
+                .filter((tool) => !tool.installed)
+                .map((tool) => tool.id)
+                .join(", ");
+              addStatusMessage(
+                `Media tools are still being set up in the background: ${missing || "unknown tools"}`,
+              );
+            } else {
+              addStatusMessage(
+                "FFmpeg, FFprobe, yt-dlp, MediaInfo, and MKVToolNix loaded",
+              );
+            }
+            reportStartupStage("media-tools-checked");
+          })
+          .catch((error: unknown) => {
+            console.warn("Media-tool check failed:", error);
+            addStatusMessage("Media-tool check failed");
+          });
+        await Promise.allSettled([pluginInit, mediaToolsCheck]);
+        reportStartupStage("startup-complete");
       } catch (error) {
         console.error("Initialization error:", error);
         addStatusMessage("Failed to initialize application");
@@ -509,3 +540,4 @@ export default function App(): JSX.Element {
     </div>
   );
 }
+
