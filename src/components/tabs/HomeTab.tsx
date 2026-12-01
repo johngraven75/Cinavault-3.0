@@ -200,7 +200,7 @@ export default function HomeTab(): JSX.Element {
   const [authoritativeCount, setAuthoritativeCount] = useState<number | null>(null);
   const [titleInitialFilter, setTitleInitialFilter] =
     useState<TitleInitialFilter>("all");
-  const [metadataCheckId, setMetadataCheckId] = useState<number | null>(null);
+  const [metadataCheckId, setMetadataCheckId] = useState<number | null | undefined>(null);
   const [libraryLoadError, setLibraryLoadError] = useState<string | null>(null);
   const libraryLoadGenerationRef = useRef(0);
   // Auto-compile stops after MAX_AUTO_LOAD_PAGES pages past the first;
