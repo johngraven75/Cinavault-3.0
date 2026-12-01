@@ -91,7 +91,7 @@ pub fn get_media_items_page_data(
         )?,
     };
     let items = database.get_media_items_data(media_type, Some(limit), Some(offset))?;
-    let has_more = offset + items.len() as i64 < total;
+    let has_more = offset + (items.len() as i64) < total;
     Ok(MediaItemsPage {
         items,
         total,
@@ -199,7 +199,10 @@ pub fn search_library(
 }
 
 #[tauri::command]
-pub fn get_media_item_by_id(state: State<AppState>, id: i64) -> Result<Option<MediaItem>, String> {
+pub fn get_media_item_by_id(
+    state: State<AppState>,
+    id: i64,
+) -> Result<Option<MediaItem>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     get_media_item_by_id_data(&db, id).map_err(|e| e.to_string())
 }
