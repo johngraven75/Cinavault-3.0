@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 
 import {
   buildLibraryPageRequest,
+  buildLibrarySearchRequest,
   hasMoreLibraryPages,
   LIBRARY_PAGE_SIZE,
+  LIBRARY_SEARCH_LIMIT,
   mergeLibraryPage,
   shouldAutoLoadNextLibraryPage,
 } from "../src/utils/libraryLoadPolicy.ts";
@@ -57,4 +59,20 @@ test("shouldAutoLoadNextLibraryPage keeps full-library loading moving after a fu
     shouldAutoLoadNextLibraryPage(Array.from({ length: 120 })),
     false,
   );
+});
+
+test("buildLibrarySearchRequest caps server-side search and trims the query", () => {
+  assert.equal(LIBRARY_SEARCH_LIMIT, 100);
+  assert.deepEqual(buildLibrarySearchRequest("  Dune  "), {
+    query: "Dune",
+    limit: 100,
+  });
+  assert.deepEqual(buildLibrarySearchRequest("Dune", 25), {
+    query: "Dune",
+    limit: 25,
+  });
+  assert.deepEqual(buildLibrarySearchRequest("Dune", 0), {
+    query: "Dune",
+    limit: 1,
+  });
 });

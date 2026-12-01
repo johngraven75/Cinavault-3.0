@@ -12,10 +12,11 @@ import {
 } from "../../utils/libraryAlphabetFilter";
 import {
   buildLibraryPageRequest,
-  hasMoreLibraryPages,
+  buildLibrarySearchRequest,
   LIBRARY_PAGE_SIZE,
+  LIBRARY_SEARCH_LIMIT,
+  type MediaItemsPage,
   mergeLibraryPage,
-  shouldAutoLoadNextLibraryPage,
 } from "../../utils/libraryLoadPolicy";
 import {
   canPlayMediaItem,
@@ -48,12 +49,6 @@ interface ShelfOption {
   id: Shelf;
   label: string;
   icon: LucideIcon;
-}
-
-interface LibraryCount {
-  total: number;
-  mediaType?: string | null;
-  capped: boolean;
 }
 
 interface MetadataCheckResult {
@@ -175,39 +170,24 @@ export default function HomeTab(): JSX.Element {
     useState<TitleInitialFilter>("all");
   const [metadataCheckId, setMetadataCheckId] = useState<number | null>(null);
   const [libraryLoadError, setLibraryLoadError] = useState<string | null>(null);
+  // Server-side search results. Null means "no search active": the grid shows
+  // the paged library. While a search is active, paging/auto-load pause and
+  // the grid shows only the backend matches.
+  const [serverSearchItems, setServerSearchItems] = useState<MediaItem[] | null>(null);
+  const [searchTruncated, setSearchTruncated] = useState(false);
+  const [searchingLibrary, setSearchingLibrary] = useState(false);
+  const searchGenerationRef = useRef(0);
+  const pagedHasMoreRef = useRef(false);
   const libraryLoadGenerationRef = useRef(0);
 
   const requestMediaPage = useCallback(
     (offset: number) =>
-      invoke<MediaItem[]>(
-        "get_media_items",
+      invoke<MediaItemsPage<MediaItem>>(
+        "get_media_items_page",
         buildLibraryPageRequest({ mediaType: typeFilter, offset }),
       ),
     [typeFilter],
   );
-
-  const requestAuthoritativeCount = useCallback(async (): Promise<number> => {
-    const result = await invoke<LibraryCount>("get_library_count", {
-      mediaType: typeFilter === "all" ? null : typeFilter,
-    });
-    if (result.capped) {
-      throw new Error("Library count contract unexpectedly reported a capped total");
-    }
-    const total = Number(result.total);
-    if (!Number.isSafeInteger(total) || total < 0) {
-      throw new Error("Library count contract returned an invalid total");
-    }
-    return total;
-  }, [typeFilter]);
-
-  const refreshAuthoritativeCount = useCallback(async () => {
-    try {
-      setAuthoritativeCount(await requestAuthoritativeCount());
-    } catch (error) {
-      setAuthoritativeCount(null);
-      addStatusMessage(`Authoritative library count unavailable: ${String(error)}`);
-    }
-  }, [addStatusMessage, requestAuthoritativeCount]);
 
   const applyUpdatedMediaItem = useCallback(
     (updated: Partial<MediaItem> & { id?: number }) => {
@@ -232,22 +212,21 @@ export default function HomeTab(): JSX.Element {
     setLibraryLoadError(null);
 
     try {
-      const [items, exactCount] = await Promise.all([
-        requestMediaPage(0),
-        requestAuthoritativeCount(),
-      ]);
+      // One round trip: the page carries its own authoritative total and
+      // hasMore, so no separate count call is needed.
+      const page = await requestMediaPage(0);
       if (generation !== libraryLoadGenerationRef.current) return;
 
-      const hasMore = hasMoreLibraryPages(items);
-      setMediaItems(items);
-      setLibraryOffset(items.length);
-      setLibraryHasMore(hasMore);
-      setAuthoritativeCount(exactCount);
-      setAutoLoadingLibrary(shouldAutoLoadNextLibraryPage(items));
+      setMediaItems(page.items);
+      setLibraryOffset(page.items.length);
+      setLibraryHasMore(page.hasMore);
+      pagedHasMoreRef.current = page.hasMore;
+      setAuthoritativeCount(page.total);
+      setAutoLoadingLibrary(page.hasMore);
       addStatusMessage(
-        hasMore
-          ? `HUD opened ${items.length} records; authoritative inventory is ${exactCount.toLocaleString()} and the full library is compiling`
-          : `HUD loaded all ${exactCount.toLocaleString()} vault records`,
+        page.hasMore
+          ? `HUD opened ${page.items.length} records; authoritative inventory is ${page.total.toLocaleString()} and the full library is compiling`
+          : `HUD loaded all ${page.total.toLocaleString()} vault records`,
       );
     } catch (error) {
       if (generation !== libraryLoadGenerationRef.current) return;
@@ -255,6 +234,7 @@ export default function HomeTab(): JSX.Element {
       setSelectedMedia(null);
       setLibraryOffset(0);
       setLibraryHasMore(false);
+      pagedHasMoreRef.current = false;
       setAutoLoadingLibrary(false);
       setAuthoritativeCount(null);
       const message = error instanceof Error ? error.message : String(error);
@@ -265,7 +245,6 @@ export default function HomeTab(): JSX.Element {
     }
   }, [
     addStatusMessage,
-    requestAuthoritativeCount,
     requestMediaPage,
     setMediaItems,
     setSelectedMedia,
@@ -277,24 +256,25 @@ export default function HomeTab(): JSX.Element {
       const generation = libraryLoadGenerationRef.current;
       setLoadingMore(true);
       try {
-        const items = await requestMediaPage(libraryOffset);
+        const page = await requestMediaPage(libraryOffset);
         if (generation !== libraryLoadGenerationRef.current) return;
-        const mergedItems = mergeLibraryPage(mediaItems, items);
-        const hasMore = hasMoreLibraryPages(items);
+        const mergedItems = mergeLibraryPage(mediaItems, page.items);
+        const hasMore = page.hasMore;
         setMediaItems(mergedItems);
-        setLibraryOffset(libraryOffset + items.length);
+        setLibraryOffset(libraryOffset + page.items.length);
         setLibraryHasMore(hasMore);
+        pagedHasMoreRef.current = hasMore;
+        setAuthoritativeCount(page.total);
         setAutoLoadingLibrary(
-          automatic && shouldAutoLoadNextLibraryPage(items),
+          automatic && hasMore,
         );
         if (!hasMore) {
-          await refreshAuthoritativeCount();
           addStatusMessage(
             `HUD library compile complete: ${mergedItems.length.toLocaleString()} records loaded`,
           );
         } else if (!automatic) {
           addStatusMessage(
-            `Loaded ${items.length} more records (${mergedItems.length.toLocaleString()} currently in view memory)`,
+            `Loaded ${page.items.length} more records (${mergedItems.length.toLocaleString()} currently in view memory)`,
           );
         }
       } catch (error) {
@@ -311,7 +291,6 @@ export default function HomeTab(): JSX.Element {
       loading,
       loadingMore,
       mediaItems,
-      refreshAuthoritativeCount,
       requestMediaPage,
       setMediaItems,
     ],
@@ -335,23 +314,63 @@ export default function HomeTab(): JSX.Element {
     return () => window.removeEventListener("cinavault:library-refresh", refresh);
   }, [loadMedia]);
 
+  // Server-side search: the query runs in SQLite (`search_library`, capped)
+  // instead of filtering only the rows already loaded. Debounced so one
+  // keystroke burst costs one IPC call; stale responses are ignored.
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query) {
+      searchGenerationRef.current += 1;
+      setServerSearchItems(null);
+      setSearchTruncated(false);
+      setSearchingLibrary(false);
+      // The paged rows are still in memory; restore their paging state.
+      setLibraryHasMore(pagedHasMoreRef.current);
+      setAutoLoadingLibrary(pagedHasMoreRef.current);
+      return;
+    }
+    const generation = searchGenerationRef.current + 1;
+    searchGenerationRef.current = generation;
+    setSearchingLibrary(true);
+    setLibraryHasMore(false);
+    setAutoLoadingLibrary(false);
+    const timer = window.setTimeout(() => {
+      void invoke<MediaItem[]>(
+        "search_library",
+        buildLibrarySearchRequest(query),
+      )
+        .then((results) => {
+          if (generation !== searchGenerationRef.current) return;
+          setServerSearchItems(results);
+          setSearchTruncated(results.length >= LIBRARY_SEARCH_LIMIT);
+          setSearchingLibrary(false);
+          addStatusMessage(
+            results.length >= LIBRARY_SEARCH_LIMIT
+              ? `Server search for "${query}" returned the first ${LIBRARY_SEARCH_LIMIT} matches — refine the query for more`
+              : `Server search found ${results.length} record${results.length === 1 ? "" : "s"} for "${query}"`,
+          );
+        })
+        .catch((error) => {
+          if (generation !== searchGenerationRef.current) return;
+          setServerSearchItems([]);
+          setSearchTruncated(false);
+          setSearchingLibrary(false);
+          addStatusMessage(`Server search failed: ${String(error)}`);
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, addStatusMessage]);
+
   const displayableMediaItems = useMemo(
     () => mediaItems.filter(isLibraryDisplayableMediaItem),
     [mediaItems],
   );
 
   const filteredItems = useMemo(() => {
-    let items = displayableMediaItems;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      items = items.filter(
-        (item) =>
-          item.title.toLowerCase().includes(q) ||
-          item.genre?.toLowerCase().includes(q) ||
-          item.resolution?.toLowerCase().includes(q) ||
-          item.codec?.toLowerCase().includes(q),
-      );
-    }
+    // While a search is active the base list is the backend result set;
+    // otherwise it is the paged library. The old client-side title filter
+    // only ever saw the loaded pages, so it is gone.
+    let items = serverSearchItems ?? displayableMediaItems;
     if (typeFilter !== "all") {
       items = items.filter((item) => item.media_type === typeFilter);
     }
@@ -360,7 +379,7 @@ export default function HomeTab(): JSX.Element {
     else if (activeShelf === "favorites") items = items.filter((item) => item.favorite);
     else items = sortRecent(items);
     return filterItemsByTitleInitial(items, titleInitialFilter);
-  }, [activeShelf, displayableMediaItems, searchQuery, titleInitialFilter, typeFilter]);
+  }, [activeShelf, displayableMediaItems, serverSearchItems, titleInitialFilter, typeFilter]);
 
   const heroItem = selectedMedia || filteredItems[0] || null;
   const heroImageSrc = heroItem
@@ -520,15 +539,22 @@ export default function HomeTab(): JSX.Element {
         </div>
       </section>
 
+      {serverSearchItems !== null && searchTruncated && (
+        <div className="cyber-panel rounded-[12px] px-4 py-2 text-xs text-cv-subtext">
+          Server search returned the first {LIBRARY_SEARCH_LIMIT} matches for
+          &ldquo;{searchQuery.trim()}&rdquo; — refine the query to narrow it down.
+        </div>
+      )}
+
       <section className={`grid gap-4 ${selectedMedia ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
         <div>
-          {loading ? (
+          {loading || searchingLibrary ? (
             <div className="cyber-grid">{Array.from({ length: 12 }).map((_, index) => <div key={index} className="cyber-card shimmer h-56" />)}</div>
           ) : filteredItems.length === 0 ? (
             <div className="cyber-panel rounded-[18px] p-12 text-center">
               <Film size={48} className="mx-auto mb-4 text-cv-subtext/40" />
-              <h3 className="text-lg font-black uppercase tracking-[0.12em] text-cv-text">{libraryLoadError ? "Library Bridge Offline" : "No Media Found"}</h3>
-              <p className="mt-2 text-sm text-cv-subtext">{libraryLoadError ? "No demo records are loaded when the backend is unavailable." : "Add media sources and scan to populate the holographic vault."}</p>
+              <h3 className="text-lg font-black uppercase tracking-[0.12em] text-cv-text">{libraryLoadError ? "Library Bridge Offline" : serverSearchItems !== null ? "No Matches Found" : "No Media Found"}</h3>
+              <p className="mt-2 text-sm text-cv-subtext">{libraryLoadError ? "No demo records are loaded when the backend is unavailable." : serverSearchItems !== null ? `No vault records match "${searchQuery.trim()}". Try a different title, genre, or keyword.` : "Add media sources and scan to populate the holographic vault."}</p>
             </div>
           ) : libraryView === "card" ? (
             <div className="cyber-grid">
@@ -629,3 +655,4 @@ function CardVisual({ item }: { item: MediaItem }): JSX.Element {
     </div>
   );
 }
+

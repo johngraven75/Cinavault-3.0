@@ -20,6 +20,7 @@ mod iptv;
 mod jellyfin;
 mod library_artifacts;
 mod library_count;
+mod library_page;
 mod media_tools;
 mod metadata {
     include!(concat!(env!("OUT_DIR"), "/metadata_without_commands.rs"));
@@ -186,6 +187,9 @@ pub fn run() {
             db::get_recent_media,
             db::get_unverified_media,
             library_count::get_library_count,
+            library_page::get_media_items_page,
+            library_page::search_library,
+            library_page::get_media_item_by_id,
             db::verify_media_item,
             db::get_sources,
             db::add_source,
@@ -406,3 +410,4 @@ fn pick_folder() -> Result<Option<String>, String> {
 fn pick_file() -> Result<Option<String>, String> {
     Ok(None)
 }
+
