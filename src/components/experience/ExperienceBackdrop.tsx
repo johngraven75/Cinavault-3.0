@@ -46,6 +46,8 @@ export default function ExperienceBackdrop() {
   // The aurora drift, orbit animation, scan beam, and particle field are
   // gated on the user's motion/particle settings and on
   // prefers-reduced-motion. When off, only the static layers render.
+  // (Past this guard `reducedMotion` is always false, so the animated
+  // branches below need no `reducedMotion ? ... : ...` ternaries.)
   const effectsEnabled = motionEnabled && particlesEnabled && !reducedMotion;
   if (!effectsEnabled) {
     return (
@@ -63,15 +65,15 @@ export default function ExperienceBackdrop() {
       <div className="cv-deep-space" />
       <motion.div
         className="cv-aurora cv-aurora-a"
-        style={reducedMotion ? undefined : { x: driftX, y: driftY }}
+        style={{ x: driftX, y: driftY }}
       />
       <motion.div
         className="cv-aurora cv-aurora-b"
-        style={reducedMotion ? undefined : { x: reverseX, y: reverseY }}
+        style={{ x: reverseX, y: reverseY }}
       />
       <motion.div
         className="cv-aurora cv-aurora-c"
-        style={reducedMotion ? undefined : { x: driftX, y: reverseY }}
+        style={{ x: driftX, y: reverseY }}
       />
 
       <div className="cv-orbit-system cv-orbit-system-a">
@@ -102,15 +104,11 @@ export default function ExperienceBackdrop() {
               width: particle.size,
               height: particle.size,
             }}
-            animate={
-              reducedMotion
-                ? { opacity: 0.35 }
-                : {
-                    opacity: [0.08, 0.75, 0.12],
-                    y: [0, -18, 0],
-                    scale: [0.8, 1.5, 0.8],
-                  }
-            }
+            animate={{
+              opacity: [0.08, 0.75, 0.12],
+              y: [0, -18, 0],
+              scale: [0.8, 1.5, 0.8],
+            }}
             transition={{
               duration: particle.duration,
               delay: particle.delay,
