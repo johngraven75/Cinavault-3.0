@@ -5,7 +5,8 @@ import "./styles/media-row-poster-final-fix.css";
 import "./styles/media-card-hard-fix.css";
 import "./styles/media-card-final-standard.css";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import type { FC, JSX, WheelEvent } from "react";
+import type { ComponentType, JSX, WheelEvent } from "react";
+import { lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AnimatePresence, motion } from "framer-motion";
@@ -17,18 +18,29 @@ import Sidebar from "./components/Sidebar";
 import Header from "./components/Header";
 import ExperienceBackdrop from "./components/experience/ExperienceBackdrop";
 import HomeTab from "./components/tabs/HomeTab";
-import MediaSourcesTab from "./components/tabs/MediaSourcesTab";
-import DownloadsTab from "./components/tabs/DownloadsTab";
-import LiveTVTab from "./components/tabs/LiveTVTab";
-import ServerTab from "./components/tabs/ServerTab";
-import SecurityTab from "./components/tabs/SecurityTab";
-import RemoteAccessTab from "./components/tabs/RemoteAccessTab";
-import AdvancedTab from "./components/tabs/AdvancedTab";
-import CloudNASTab from "./components/tabs/CloudNASTab";
-import PluginsTab from "./components/tabs/PluginsTab";
-import AIDiagnosticsTab from "./components/tabs/AIDiagnosticsTab";
-import HFModelsTab from "./components/tabs/HFModelsTab";
-import SettingsTab from "./components/tabs/SettingsTab";
+
+// Every tab except Home loads on demand: the first paint used to carry all
+// 13 tabs. Each lazy chunk is fetched the first time its tab opens.
+const MediaSourcesTab = lazy(() => import("./components/tabs/MediaSourcesTab"));
+const DownloadsTab = lazy(() => import("./components/tabs/DownloadsTab"));
+const LiveTVTab = lazy(() => import("./components/tabs/LiveTVTab"));
+const ServerTab = lazy(() => import("./components/tabs/ServerTab"));
+const SecurityTab = lazy(() => import("./components/tabs/SecurityTab"));
+const RemoteAccessTab = lazy(() => import("./components/tabs/RemoteAccessTab"));
+const AdvancedTab = lazy(() => import("./components/tabs/AdvancedTab"));
+const CloudNASTab = lazy(() => import("./components/tabs/CloudNASTab"));
+const PluginsTab = lazy(() => import("./components/tabs/PluginsTab"));
+const AIDiagnosticsTab = lazy(() => import("./components/tabs/AIDiagnosticsTab"));
+const HFModelsTab = lazy(() => import("./components/tabs/HFModelsTab"));
+const SettingsTab = lazy(() => import("./components/tabs/SettingsTab"));
+
+function TabFallback(): JSX.Element {
+  return (
+    <div className="cyber-panel rounded-[18px] p-12 text-center">
+      <div className="text-sm text-cv-subtext">Opening tab…</div>
+    </div>
+  );
+}
 import { pluginEngine } from "./data/pluginAdapter";
 import {
   getWheelDeltaPixels,
@@ -44,7 +56,7 @@ import {
   initializePermanentMediaPluginsAtStartup,
 } from "./services/startupMediaPluginService";
 
-const TAB_COMPONENTS: Record<TabId, FC> = {
+const TAB_COMPONENTS: Record<TabId, ComponentType> = {
   home: HomeTab,
   sources: MediaSourcesTab,
   downloads: DownloadsTab,
@@ -162,21 +174,18 @@ const TAB_MOTION = {
     y: 34,
     scale: 0.975,
     rotateX: 2.2,
-    filter: "blur(12px)",
   },
   animate: {
     opacity: 1,
     y: 0,
     scale: 1,
     rotateX: 0,
-    filter: "blur(0px)",
   },
   exit: {
     opacity: 0,
     y: -20,
     scale: 0.988,
     rotateX: -1.5,
-    filter: "blur(10px)",
   },
 };
 
@@ -235,9 +244,25 @@ async function saveAllSettingsToBackend(
   } catch (error) {
     console.warn("Local settings backup failed:", error);
   }
-  for (const [key, value] of Object.entries(state)) {
-    await invoke("set_setting", { key, value });
+  // One batched `set_settings` IPC call instead of one `set_setting` call
+  // per key. If the backend predates the batch command, fall back to the
+  // old per-key saves so settings are still persisted.
+  try {
+    await invoke("set_settings", { settings: state });
+  } catch (error) {
+    console.warn("Batched settings save unavailable; saving per key:", error);
+    for (const [key, value] of Object.entries(state)) {
+      await invoke("set_setting", { key, value });
+    }
   }
+}
+
+function reportSplashProgress(progress: number, status: string): void {
+  window.dispatchEvent(
+    new CustomEvent("cinavault:splash-progress", {
+      detail: { progress, status },
+    }),
+  );
 }
 
 export default function App(): JSX.Element {
@@ -285,8 +310,10 @@ export default function App(): JSX.Element {
 
     const initializeApplication = async () => {
       try {
-        restorePersistedState(readLocalPersistedState());
+        // The local blob is parsed once and reused; the backend copy is
+        // layered on top without re-reading localStorage.
         const localState = readLocalPersistedState();
+        restorePersistedState(localState);
         let persistedState = localState;
         try {
           const backendState =
@@ -298,26 +325,45 @@ export default function App(): JSX.Element {
 
         restorePersistedState(persistedState);
         hasRestoredSettings.current = true;
+        reportSplashProgress(55, "Settings restored");
         if (cancelled) return;
-
-        await pluginEngine.initialize();
-        const mediaTools = await ensurePermanentMediaPluginsAtStartup();
-        if (!mediaTools.ready) {
-          const missing = mediaTools.tools
-            .filter((tool) => !tool.installed)
-            .map((tool) => tool.id)
-            .join(", ");
-          addStatusMessage(
-            `Automatic media-tool setup needs attention: ${missing || "unknown tools"}`,
-          );
-        } else {
-          addStatusMessage(
-            "FFmpeg, FFprobe, yt-dlp, MediaInfo, and MKVToolNix loaded",
-          );
-        }
 
         const appWindow = getCurrentWindow();
         await appWindow.setTitle(WINDOW_TITLE);
+
+        // Plugin validation and media-tool checks run fully off the
+        // critical path: the shell is already usable while they finish in
+        // the background. Previously startup awaited both before doing
+        // anything else.
+        void pluginEngine
+          .initialize()
+          .then(() => {
+            reportSplashProgress(75, "Plugins ready");
+          })
+          .catch((error: unknown) => {
+            console.warn("Plugin initialization failed:", error);
+            addStatusMessage("Plugin initialization failed");
+          });
+        void ensurePermanentMediaPluginsAtStartup()
+          .then((mediaTools) => {
+            if (!mediaTools.ready) {
+              const missing = mediaTools.tools
+                .filter((tool) => !tool.installed)
+                .map((tool) => tool.id)
+                .join(", ");
+              addStatusMessage(
+                `Automatic media-tool setup needs attention: ${missing || "unknown tools"}`,
+              );
+            } else {
+              addStatusMessage(
+                "FFmpeg, FFprobe, yt-dlp, MediaInfo, and MKVToolNix loaded",
+              );
+            }
+          })
+          .catch((error: unknown) => {
+            console.warn("Media-tool startup check failed:", error);
+            addStatusMessage("Media-tool startup check failed");
+          });
       } catch (error) {
         console.error("Initialization error:", error);
         addStatusMessage("Failed to initialize application");
@@ -427,8 +473,8 @@ export default function App(): JSX.Element {
             <div className="relative z-10 grid min-h-[172px] grid-cols-1 items-end gap-5 p-5 lg:grid-cols-[minmax(0,1fr)_380px] lg:p-6">
               <motion.div
                 key={`${activeTab}-title`}
-                initial={{ opacity: 0, x: -20, filter: "blur(8px)" }}
-                animate={{ opacity: 1, x: 0, filter: "blur(0px)" }}
+                initial={{ opacity: 0, x: -20 }}
+                animate={{ opacity: 1, x: 0 }}
                 transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
               >
                 <div className="cv-stage-kicker">
@@ -497,7 +543,9 @@ export default function App(): JSX.Element {
                 style={{ transformPerspective: 1200 }}
               >
                 {CurrentTabComponent ? (
-                  <CurrentTabComponent />
+                  <Suspense fallback={<TabFallback />}>
+                    <CurrentTabComponent />
+                  </Suspense>
                 ) : (
                   <div>Tab not found</div>
                 )}

@@ -20,6 +20,7 @@ import {
   connectCastingDevice,
   disconnectCastingDevice,
   discoverCastingDevices,
+  getCachedCastingDevices,
   getCastingSession,
   startCasting,
   updateCastingPlayback,
@@ -38,13 +39,21 @@ function errorMessage(error: unknown): string {
 
 export default function CastingTab() {
   const { selectedMedia, addStatusMessage } = useAppStore();
-  const [devices, setDevices] = useState<CastingDevice[]>([]);
+  const [devices, setDevices] = useState<CastingDevice[]>(() =>
+    getCachedCastingDevices(),
+  );
   const [scanning, setScanning] = useState(false);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [activeDevice, setActiveDevice] = useState<CastingDevice | null>(null);
   const [session, setSession] = useState<CastingSession | null>(() => getCastingSession());
   const [mediaUrl, setMediaUrl] = useState(selectedMedia?.file_path ?? "");
-  const [message, setMessage] = useState("Ready to discover nearby devices");
+  // No auto-scan on open: discovery is a multi-second network sweep, so
+  // the tab shows the (TTL-bounded) cached list and scans on demand.
+  const [message, setMessage] = useState(
+    getCachedCastingDevices().length > 0
+      ? "Showing recently discovered devices — tap Scan to refresh"
+      : "Ready to discover nearby devices",
+  );
 
   useEffect(() => {
     setMediaUrl(selectedMedia?.file_path ?? "");
@@ -80,9 +89,8 @@ export default function CastingTab() {
     }
   };
 
-  useEffect(() => {
-    void scan();
-  }, []);
+  // Discovery runs only from the Scan button — opening this tab no longer
+  // triggers a network sweep.
 
   const connect = async (device: CastingDevice): Promise<void> => {
     setConnectingId(device.id);

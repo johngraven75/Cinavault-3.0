@@ -803,6 +803,22 @@ impl Database {
         Ok(())
     }
 
+    /// Persist a whole settings map in a single transaction: one IPC round
+    /// trip and one SQLite transaction instead of one round trip per key.
+    /// The transaction is all-or-nothing, matching the old behaviour where
+    /// a failed save surfaced an error instead of a silent partial write.
+    pub fn set_settings_data(&mut self, settings: &[(&str, &str)]) -> SqlResult<()> {
+        let conn = self.conn.transaction()?;
+        {
+            let mut statement =
+                conn.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)")?;
+            for (key, value) in settings {
+                statement.execute(params![key, value])?;
+            }
+        }
+        conn.commit()
+    }
+
     // ── Feature settings ──
     pub fn get_feature_settings_data(&self) -> SqlResult<Vec<serde_json::Value>> {
         let mut stmt = self
@@ -1644,6 +1660,19 @@ pub fn get_setting(state: State<AppState>, key: String) -> Result<Option<String>
 pub fn set_setting(state: State<AppState>, key: String, value: String) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.set_setting_data(&key, &value).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_settings(
+    state: State<AppState>,
+    settings: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let mut db = state.db.lock().map_err(|e| e.to_string())?;
+    let pairs: Vec<(&str, &str)> = settings
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    db.set_settings_data(&pairs).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

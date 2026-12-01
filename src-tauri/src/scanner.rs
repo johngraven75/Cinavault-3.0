@@ -1,16 +1,16 @@
 // CinaVault Premium — responsive external-drive media scanner
-use crate::db::{MediaItem, MediaSource};
+use crate::db::MediaSource;
 use crate::library_artifacts::{
     is_generated_chapter_image_path, is_sidecar_artwork_image, sidecar_poster_path_for_video,
 };
 use crate::AppState;
-use rusqlite::OptionalExtension;
 use std::collections::{BTreeSet, HashSet};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use tauri::State;
 use walkdir::WalkDir;
 
@@ -26,12 +26,6 @@ impl Drop for ScanGuard {
     fn drop(&mut self) {
         SCANNING.store(false, Ordering::Relaxed);
     }
-}
-
-#[derive(Debug, Default)]
-struct ScanFileCollection {
-    files: Vec<(String, String, u64)>,
-    errors: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -127,58 +121,6 @@ fn normalize_source_path(raw: &str) -> PathBuf {
         return PathBuf::from(format!("{}\\", trimmed));
     }
     PathBuf::from(trimmed)
-}
-
-fn collect_media_files(path: &Path) -> Result<ScanFileCollection, String> {
-    if !path.exists() {
-        return Err(format!(
-            "Source path does not exist or drive is offline: {}",
-            path.display()
-        ));
-    }
-    if !path.is_dir() {
-        return Err(format!(
-            "Source path is not a directory: {}",
-            path.display()
-        ));
-    }
-
-    let mut result = ScanFileCollection::default();
-    for entry in WalkDir::new(path).follow_links(false).into_iter() {
-        if CANCEL_FLAG.load(Ordering::Relaxed) {
-            break;
-        }
-        let entry = match entry {
-            Ok(value) => value,
-            Err(error) => {
-                result.errors.push(format!("walk error: {error}"));
-                continue;
-            }
-        };
-        let current_path = entry.path();
-        if !entry.file_type().is_file() || !should_index_path(current_path) {
-            continue;
-        }
-        let Some(extension) = current_path.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let Some(media_type) = detect_media_type(extension) else {
-            continue;
-        };
-
-        match entry.metadata() {
-            Ok(metadata) => result.files.push((
-                current_path.to_string_lossy().to_string(),
-                media_type.to_string(),
-                metadata.len(),
-            )),
-            Err(error) => result.errors.push(format!(
-                "metadata error for {}: {error}",
-                current_path.display()
-            )),
-        }
-    }
-    Ok(result)
 }
 
 fn extract_embedded_title(file_path: &str) -> Option<String> {
@@ -379,97 +321,208 @@ pub async fn discover_media_sources(
     }))
 }
 
+/// Files are written in batches of this size, each batch in a single
+/// transaction with prepared statements (see `write_scan_batch`).
+const SCAN_BATCH_SIZE: usize = 500;
+
+/// Stream a source tree to the caller in batches instead of walking the
+/// whole tree into one `Vec` first: memory stays bounded at one batch plus
+/// the channel buffer, and progress counters advance while the walk runs.
+/// Returns `(files_found, walk_errors)`.
+fn walk_source_batches<F>(path: &Path, mut on_batch: F) -> Result<(u64, Vec<String>), String>
+where
+    F: FnMut(Vec<(String, String, u64)>) -> Result<(), String>,
+{
+    if !path.exists() {
+        return Err(format!(
+            "Source path does not exist or drive is offline: {}",
+            path.display()
+        ));
+    }
+    if !path.is_dir() {
+        return Err(format!(
+            "Source path is not a directory: {}",
+            path.display()
+        ));
+    }
+
+    let mut batch: Vec<(String, String, u64)> = Vec::with_capacity(SCAN_BATCH_SIZE);
+    let mut errors = Vec::new();
+    let mut found = 0u64;
+    for entry in WalkDir::new(path).follow_links(false).into_iter() {
+        if CANCEL_FLAG.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = match entry {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(format!("walk error: {error}"));
+                continue;
+            }
+        };
+        let current_path = entry.path();
+        if !entry.file_type().is_file() || !should_index_path(current_path) {
+            continue;
+        }
+        let Some(extension) = current_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(media_type) = detect_media_type(extension) else {
+            continue;
+        };
+
+        match entry.metadata() {
+            Ok(metadata) => {
+                batch.push((
+                    current_path.to_string_lossy().to_string(),
+                    media_type.to_string(),
+                    metadata.len(),
+                ));
+                found += 1;
+                if batch.len() >= SCAN_BATCH_SIZE {
+                    on_batch(std::mem::take(&mut batch))?;
+                }
+            }
+            Err(error) => errors.push(format!(
+                "metadata error for {}: {error}",
+                current_path.display()
+            )),
+        }
+    }
+    if !batch.is_empty() {
+        on_batch(batch)?;
+    }
+    Ok((found, errors))
+}
+
+/// Write one batch of scanned files in a single transaction.
+///
+/// One prepared `INSERT ... ON CONFLICT(file_path) DO UPDATE` carries the
+/// sidecar poster and preserves a non-empty stored poster in SQL, so the
+/// old per-file `SELECT poster_path` round trip is gone; one batched
+/// `IN (...)` lookup per batch is all that is needed to tell added rows
+/// from updated rows. Returns `(added, updated, errors)`.
+fn write_scan_batch(
+    db: &mut crate::db::Database,
+    source: &MediaSource,
+    files: &[(String, String, u64)],
+    now: &str,
+) -> Result<(u64, u64, Vec<String>), String> {
+    if files.is_empty() {
+        return Ok((0, 0, Vec::new()));
+    }
+    let tx = db.conn.transaction().map_err(|error| error.to_string())?;
+
+    let mut existing: HashSet<String> = HashSet::with_capacity(files.len());
+    {
+        let placeholders = files.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT file_path FROM media_items WHERE file_path IN ({placeholders})");
+        let mut statement = tx.prepare(&sql).map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(files.iter().map(|file| &file.0)),
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())?;
+        for path in rows.flatten() {
+            existing.insert(path);
+        }
+    }
+
+    let mut added = 0u64;
+    let mut updated = 0u64;
+    let mut errors = Vec::new();
+    {
+        let mut upsert = tx
+            .prepare(
+                "INSERT INTO media_items (title, file_path, media_type, file_size, source_id, poster_path, date_added) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(file_path) DO UPDATE SET \
+                     title = excluded.title, \
+                     media_type = excluded.media_type, \
+                     file_size = excluded.file_size, \
+                     source_id = excluded.source_id, \
+                     poster_path = CASE \
+                         WHEN (media_items.poster_path IS NULL OR trim(media_items.poster_path) = '') \
+                             AND excluded.poster_path IS NOT NULL \
+                             AND trim(excluded.poster_path) <> '' \
+                         THEN excluded.poster_path \
+                         ELSE media_items.poster_path \
+                     END",
+            )
+            .map_err(|error| error.to_string())?;
+        for (file_path, media_type, file_size) in files {
+            if CANCEL_FLAG.load(Ordering::Relaxed) {
+                break;
+            }
+            SCAN_CURRENT.fetch_add(1, Ordering::Relaxed);
+            let poster_path = sidecar_poster_path_for_video(Path::new(file_path))
+                .map(|path| path.to_string_lossy().to_string());
+            let title = title_from_filename(Path::new(file_path));
+            let result = upsert.execute(rusqlite::params![
+                title,
+                file_path,
+                scanned_media_type(source, file_path, media_type),
+                *file_size as i64,
+                source.id,
+                poster_path,
+                now,
+            ]);
+            match result {
+                Ok(_) => {
+                    if existing.contains(file_path) {
+                        updated += 1;
+                    } else {
+                        added += 1;
+                    }
+                }
+                Err(error) => {
+                    errors.push(format!("library upsert failed for {file_path}: {error}"))
+                }
+            }
+        }
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok((added, updated, errors))
+}
+
+fn update_source_status(
+    state: &State<AppState>,
+    source: &MediaSource,
+    now: &str,
+    found: u64,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|error| error.to_string())?;
+    db.conn
+        .execute(
+            "UPDATE media_sources SET last_scanned = ?1, item_count = ?2 WHERE id = ?3",
+            rusqlite::params![now, found as i64, source.id],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn scan_directory(
     state: &State<AppState>,
     source: &MediaSource,
 ) -> Result<ScanDirectoryReport, String> {
     let path = normalize_source_path(&source.path);
-    let collection = collect_media_files(&path)?;
-    SCAN_TOTAL.store(collection.files.len() as u64, Ordering::Relaxed);
     let now = chrono::Utc::now().to_rfc3339();
-    let mut report = ScanDirectoryReport {
-        found: collection.files.len() as u64,
-        errors: collection.errors,
-        ..Default::default()
-    };
+    let mut report = ScanDirectoryReport::default();
 
-    for (index, (file_path, media_type, file_size)) in collection.files.iter().enumerate() {
-        if CANCEL_FLAG.load(Ordering::Relaxed) {
-            break;
-        }
-        SCAN_CURRENT.store(index as u64 + 1, Ordering::Relaxed);
+    let (found, walk_errors) = walk_source_batches(&path, |batch| {
+        let mut db = state.db.lock().map_err(|error| error.to_string())?;
+        let (added, updated, errors) = write_scan_batch(&mut db, source, &batch, &now)?;
+        report.added += added;
+        report.updated += updated;
+        report.errors.extend(errors);
+        SCAN_TOTAL.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        Ok(())
+    })?;
+    report.found = found;
+    report.errors.extend(walk_errors);
 
-        let sidecar = sidecar_poster_path_for_video(Path::new(file_path))
-            .map(|path| path.to_string_lossy().to_string());
-        let existing = {
-            let db = state.db.lock().map_err(|error| error.to_string())?;
-            db.conn
-                .query_row(
-                    "SELECT poster_path FROM media_items WHERE file_path = ?1",
-                    rusqlite::params![file_path],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-                .flatten()
-        };
-        let poster_path = if existing
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_some()
-        {
-            None
-        } else {
-            sidecar
-        };
-
-        let item = MediaItem {
-            id: None,
-            title: title_from_filename(Path::new(file_path)),
-            file_path: file_path.clone(),
-            media_type: scanned_media_type(source, file_path, media_type),
-            year: None,
-            rating: None,
-            overview: None,
-            poster_path,
-            backdrop_path: None,
-            genre: None,
-            duration: None,
-            file_size: Some(*file_size as i64),
-            resolution: None,
-            codec: None,
-            verified: false,
-            watched: false,
-            favorite: false,
-            date_added: now.clone(),
-            last_played: None,
-            tmdb_id: None,
-            imdb_id: None,
-            source_id: source.id,
-        };
-
-        let result = {
-            let db = state.db.lock().map_err(|error| error.to_string())?;
-            db.upsert_scanned_media_item_data(&item)
-        };
-        match result {
-            Ok(true) => report.added += 1,
-            Ok(false) => report.updated += 1,
-            Err(error) => report
-                .errors
-                .push(format!("library upsert failed for {file_path}: {error}")),
-        }
-    }
-
-    let result = {
-        let db = state.db.lock().map_err(|error| error.to_string())?;
-        db.conn.execute(
-            "UPDATE media_sources SET last_scanned = ?1, item_count = ?2 WHERE id = ?3",
-            rusqlite::params![now, report.found as i64, source.id],
-        )
-    };
-    if let Err(error) = result {
+    if let Err(error) = update_source_status(state, source, &now, report.found) {
         report
             .errors
             .push(format!("source status update failed: {error}"));
@@ -494,13 +547,110 @@ pub async fn scan_sources(state: State<'_, AppState>) -> Result<serde_json::Valu
         db.get_sources_data().map_err(|error| error.to_string())?
     };
     let enabled = sources.iter().filter(|source| source.enabled).count() as u64;
+    let now = chrono::Utc::now().to_rfc3339();
     let mut totals = ScanDirectoryReport::default();
     let mut scanned = 0u64;
     let mut failed = 0u64;
     let mut skipped = 0u64;
     let mut reports = Vec::new();
 
-    for source in &sources {
+    // Walk enabled sources in parallel (the walk is I/O-bound) while a
+    // single thread owns every DB write: each worker streams its files in
+    // bounded batches over a channel, and this thread writes each batch in
+    // one transaction. Writes stay serialized behind the one SQLite
+    // connection, so parallel writers would only serialize on the lock.
+    let mut per_source: Vec<ScanDirectoryReport> = (0..sources.len())
+        .map(|_| ScanDirectoryReport::default())
+        .collect();
+    let mut walk_failures: Vec<Option<String>> = (0..sources.len()).map(|_| None).collect();
+    let enabled_indexes: Vec<usize> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.enabled)
+        .map(|(index, _)| index)
+        .collect();
+
+    if !CANCEL_FLAG.load(Ordering::Relaxed) && !enabled_indexes.is_empty() {
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<(usize, Vec<(String, String, u64)>)>(2);
+        let outcomes = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for &index in &enabled_indexes {
+                let source = &sources[index];
+                let path = normalize_source_path(&source.path);
+                let sender = batch_tx.clone();
+                handles.push(scope.spawn(move || {
+                    walk_source_batches(&path, |batch| {
+                        sender
+                            .send((index, batch))
+                            .map_err(|error| format!("scan batch channel closed: {error}"))
+                    })
+                }));
+            }
+            drop(batch_tx);
+            for (index, batch) in batch_rx {
+                // On cancel, keep draining (without writing) so workers
+                // blocked on a full channel can finish and drop their
+                // senders; breaking out here would hang the scope join.
+                if CANCEL_FLAG.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let source = &sources[index];
+                let write = match state.db.lock() {
+                    Ok(mut db) => write_scan_batch(&mut db, source, &batch, &now),
+                    Err(error) => Err(error.to_string()),
+                };
+                match write {
+                    Ok((added, updated, errors)) => {
+                        per_source[index].added += added;
+                        per_source[index].updated += updated;
+                        per_source[index].errors.extend(errors);
+                        SCAN_TOTAL.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        per_source[index]
+                            .errors
+                            .push(format!("batch write failed: {error}"));
+                    }
+                }
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| "scan worker panicked".to_string())
+                })
+                .collect::<Vec<_>>()
+        });
+        for (position, &index) in enabled_indexes.iter().enumerate() {
+            match &outcomes[position] {
+                Ok(Ok((found, walk_errors))) => {
+                    per_source[index].found = *found;
+                    per_source[index].errors.extend(walk_errors.iter().cloned());
+                }
+                Ok(Err(error)) => {
+                    walk_failures[index] = Some(error.clone());
+                }
+                Err(error) => {
+                    walk_failures[index] = Some(error.clone());
+                }
+            }
+        }
+        for &index in &enabled_indexes {
+            if walk_failures[index].is_none() {
+                let source = &sources[index];
+                if let Err(error) =
+                    update_source_status(&state, source, &now, per_source[index].found)
+                {
+                    per_source[index]
+                        .errors
+                        .push(format!("source status update failed: {error}"));
+                }
+            }
+        }
+    }
+
+    for (index, source) in sources.iter().enumerate() {
         if CANCEL_FLAG.load(Ordering::Relaxed) {
             break;
         }
@@ -509,38 +659,42 @@ pub async fn scan_sources(state: State<'_, AppState>) -> Result<serde_json::Valu
             reports.push(source_report_json(source, "disabled", 0, 0, 0, &[]));
             continue;
         }
-
-        match scan_directory(&state, source) {
-            Ok(report) => {
-                scanned += 1;
-                totals.found += report.found;
-                totals.added += report.added;
-                totals.updated += report.updated;
-                totals.errors.extend(
-                    report
-                        .errors
-                        .iter()
-                        .map(|error| format!("{}: {error}", source.name)),
-                );
-                reports.push(source_report_json(
-                    source,
-                    if report.errors.is_empty() {
-                        "success"
-                    } else {
-                        "partial"
-                    },
-                    report.found,
-                    report.added,
-                    report.updated,
-                    &report.errors,
-                ));
-            }
-            Err(error) => {
-                failed += 1;
-                totals.errors.push(format!("{}: {error}", source.name));
-                reports.push(source_report_json(source, "failed", 0, 0, 0, &[error]));
-            }
+        if let Some(error) = &walk_failures[index] {
+            failed += 1;
+            totals.errors.push(format!("{}: {error}", source.name));
+            reports.push(source_report_json(
+                source,
+                "failed",
+                0,
+                0,
+                0,
+                std::slice::from_ref(error),
+            ));
+            continue;
         }
+        let report = &per_source[index];
+        scanned += 1;
+        totals.found += report.found;
+        totals.added += report.added;
+        totals.updated += report.updated;
+        totals.errors.extend(
+            report
+                .errors
+                .iter()
+                .map(|error| format!("{}: {error}", source.name)),
+        );
+        reports.push(source_report_json(
+            source,
+            if report.errors.is_empty() {
+                "success"
+            } else {
+                "partial"
+            },
+            report.found,
+            report.added,
+            report.updated,
+            &report.errors,
+        ));
     }
 
     let status = if failed == 0 && totals.errors.is_empty() {
@@ -620,6 +774,37 @@ pub fn cancel_scan() -> Result<(), String> {
     Ok(())
 }
 
+/// ffprobe is only worth spawning when the stored title cannot be trusted:
+/// empty, "unknown", a bare timestamp, an underscore-joined filename, or a
+/// string that is only a release-quality marker.
+fn title_needs_embedded_probe(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return true;
+    }
+    if trimmed.contains('_') {
+        return true;
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if !compact.is_empty()
+        && (8..=14).contains(&compact.len())
+        && compact.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    const RELEASE_TOKENS: &[&str] = &[
+        "480p", "720p", "1080p", "2160p", "x264", "x265", "webrip", "bluray",
+    ];
+    let lower = trimmed.to_ascii_lowercase();
+    RELEASE_TOKENS.iter().any(|token| lower.contains(token))
+}
+
+/// Maximum concurrent ffprobe processes while applying embedded titles.
+const EMBEDDED_TITLE_WORKERS: usize = 4;
+
 #[tauri::command]
 pub async fn apply_embedded_titles(
     state: State<'_, AppState>,
@@ -636,44 +821,91 @@ pub async fn apply_embedded_titles(
         rows.filter_map(Result::ok).collect()
     };
 
-    let mut checked = 0u64;
-    let mut updated = 0u64;
-    let mut missing_files = 0u64;
-
-    for (id, file_path, current_title) in rows {
-        checked += 1;
-        if !Path::new(&file_path).exists() {
-            missing_files += 1;
-            continue;
-        }
-        let Some(title) = extract_embedded_title(&file_path) else {
-            continue;
-        };
-        if title.trim().is_empty() || title.eq_ignore_ascii_case(&current_title) {
-            continue;
-        }
-
+    // Only files whose stored title is missing or low-quality are probed;
+    // a good title is never overwritten by an ffprobe round trip.
+    let candidates: Vec<(i64, String, String)> = rows
+        .into_iter()
+        .filter(|(_, _, title)| title_needs_embedded_probe(title))
+        .collect();
+    let checked = candidates.len() as u64;
+    let skipped_good_titles = {
         let db = state.db.lock().map_err(|error| error.to_string())?;
         db.conn
-            .execute(
-                "UPDATE media_items SET title = ?1 WHERE id = ?2",
-                rusqlite::params![title, id],
-            )
-            .map_err(|error| error.to_string())?;
-        updated += 1;
-    }
+            .query_row("SELECT COUNT(*) FROM media_items", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|error| error.to_string())?
+            .saturating_sub(checked as i64) as u64
+    };
+    let missing_files = candidates
+        .iter()
+        .filter(|(_, file_path, _)| !Path::new(file_path).exists())
+        .count() as u64;
+
+    // Bounded concurrency: at most EMBEDDED_TITLE_WORKERS ffprobe processes
+    // at once, each worker owning one chunk of the candidate list.
+    let (update_tx, update_rx) = mpsc::channel::<(i64, String)>();
+    let chunk_size = candidates.len().div_ceil(EMBEDDED_TITLE_WORKERS).max(1);
+    let updates = std::thread::scope(|scope| {
+        for chunk in candidates.chunks(chunk_size) {
+            let sender = update_tx.clone();
+            scope.spawn(move || {
+                for (id, file_path, current_title) in chunk {
+                    if !Path::new(file_path).exists() {
+                        continue;
+                    }
+                    let Some(title) = extract_embedded_title(file_path) else {
+                        continue;
+                    };
+                    let title = title.trim().to_string();
+                    if title.is_empty() || title.eq_ignore_ascii_case(current_title) {
+                        continue;
+                    }
+                    if sender.send((*id, title)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(update_tx);
+        let mut updates: Vec<(i64, String)> = Vec::new();
+        for update in update_rx {
+            updates.push(update);
+        }
+        updates
+    });
+
+    // One transaction for all title updates.
+    let updated = {
+        let mut db = state.db.lock().map_err(|error| error.to_string())?;
+        let tx = db.conn.transaction().map_err(|error| error.to_string())?;
+        {
+            let mut statement = tx
+                .prepare("UPDATE media_items SET title = ?1 WHERE id = ?2")
+                .map_err(|error| error.to_string())?;
+            for (id, title) in &updates {
+                statement
+                    .execute(rusqlite::params![title, id])
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        updates.len() as u64
+    };
 
     Ok(serde_json::json!({
         "checked": checked,
         "updated": updated,
         "missing_files": missing_files,
+        "skipped_good_titles": skipped_good_titles,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_media_files, discover_and_add_sources, scanned_media_type, should_index_path,
+        discover_and_add_sources, scanned_media_type, should_index_path,
+        title_needs_embedded_probe, walk_source_batches, write_scan_batch,
     };
     use crate::db::{Database, MediaSource};
     use std::path::{Path, PathBuf};
@@ -686,7 +918,8 @@ mod tests {
 
     #[test]
     fn missing_drive_reports_clear_error() {
-        let error = collect_media_files(Path::new("/path/that/does/not/exist")).unwrap_err();
+        let error =
+            walk_source_batches(Path::new("/path/that/does/not/exist"), |_| Ok(())).unwrap_err();
         assert!(error.contains("offline") || error.contains("does not exist"));
     }
 
@@ -742,5 +975,65 @@ mod tests {
         assert_eq!(sources[0].path, movies.to_string_lossy());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn batched_upsert_counts_adds_then_updates_and_preserves_posters() {
+        let mut database = Database::new(":memory:").expect("create in-memory database");
+        let source = MediaSource {
+            id: Some(1),
+            path: "/media".to_string(),
+            source_type: "folder".into(),
+            name: "Movies".into(),
+            enabled: true,
+            last_scanned: None,
+            item_count: 0,
+        };
+        database
+            .add_source_data(&source)
+            .expect("insert test source");
+        let files = vec![
+            ("/media/Feature.mkv".to_string(), "movie".to_string(), 42u64),
+            ("/media/Short.mp4".to_string(), "movie".to_string(), 7u64),
+        ];
+        let (added, updated, errors) =
+            write_scan_batch(&mut database, &source, &files, "2026-11-30T00:00:00Z")
+                .expect("first batch writes");
+        assert_eq!((added, updated), (2, 0));
+        assert!(errors.is_empty());
+
+        // A stored poster must survive a rescan whose sidecar is absent.
+        database
+            .conn
+            .execute(
+                "UPDATE media_items SET poster_path = '/media/kept.jpg' WHERE file_path = '/media/Feature.mkv'",
+                [],
+            )
+            .expect("set stored poster");
+        let (added, updated, errors) =
+            write_scan_batch(&mut database, &source, &files, "2026-11-30T00:00:00Z")
+                .expect("second batch writes");
+        assert_eq!((added, updated), (0, 2));
+        assert!(errors.is_empty());
+        let poster: String = database
+            .conn
+            .query_row(
+                "SELECT poster_path FROM media_items WHERE file_path = '/media/Feature.mkv'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read preserved poster");
+        assert_eq!(poster, "/media/kept.jpg");
+    }
+
+    #[test]
+    fn embedded_probe_filter_only_flags_missing_or_low_quality_titles() {
+        assert!(title_needs_embedded_probe(""));
+        assert!(title_needs_embedded_probe("Unknown"));
+        assert!(title_needs_embedded_probe("202611301200"));
+        assert!(title_needs_embedded_probe("my_movie_file"));
+        assert!(title_needs_embedded_probe("Feature 1080p"));
+        assert!(!title_needs_embedded_probe("The Matrix"));
+        assert!(!title_needs_embedded_probe("Dune (2021)"));
     }
 }

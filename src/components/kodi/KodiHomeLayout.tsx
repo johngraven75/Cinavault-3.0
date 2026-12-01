@@ -27,6 +27,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useAppStore, type MediaItem } from "../../store/appStore";
+import {
+  getCachedPosterDataUrl,
+  getPosterDataUrl,
+} from "../../utils/posterDataUrlCache";
 import "../../styles/kodi-skin.css";
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -55,21 +59,35 @@ function KodiPosterImage({
   fallbackSize?: number;
 }): JSX.Element {
   const directSrc = resolveImg(path);
-  const [src, setSrc] = useState<string | undefined>(directSrc);
+  const isRemoteOrAsset = !path || /^(https?:|data:|asset:)/i.test(path);
+  const [src, setSrc] = useState<string | undefined>(() =>
+    isRemoteOrAsset
+      ? directSrc
+      : (getCachedPosterDataUrl(path as string) ?? undefined),
+  );
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let active = true;
     setFailed(false);
-    if (!path || /^(https?:|data:|asset:)/i.test(path)) {
+    if (isRemoteOrAsset) {
       setSrc(directSrc);
       return () => { active = false; };
     }
+    // Local posters resolve through the shared data-URL cache (one IPC
+    // call per distinct path) instead of one call per card mount.
+    const cached = getCachedPosterDataUrl(path as string);
+    if (cached !== undefined) {
+      setSrc(cached);
+      return () => { active = false; };
+    }
     setSrc(undefined);
-    void invoke<string>("get_poster_data_url", { path })
-      .then((value) => { if (active) setSrc(value); })
-      .catch(() => { if (active) setFailed(true); });
+    void getPosterDataUrl(path as string).then((value) => {
+      if (!active) return;
+      if (value) setSrc(value);
+      else setFailed(true);
+    });
     return () => { active = false; };
-  }, [path, directSrc]);
+  }, [path, directSrc, isRemoteOrAsset]);
 
   if (!src || failed) {
     return (

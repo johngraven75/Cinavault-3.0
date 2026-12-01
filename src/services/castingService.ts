@@ -33,6 +33,14 @@ export interface CastingSession {
 
 const SESSION_STORAGE_KEY = "cinavault_casting_session";
 const DEVICE_STORAGE_KEY = "cinavault_casting_devices";
+// Cached discoveries go stale: a device seen hours ago may have left the
+// network, so the cache is only trusted for ten minutes.
+const DEVICE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedDevices {
+  savedAt: number;
+  devices: CastingDevice[];
+}
 
 function isDesktopRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -70,15 +78,35 @@ function readCachedDevices(): CastingDevice[] {
     const raw = localStorage.getItem(DEVICE_STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? dedupeDevices(parsed as CastingDevice[]) : [];
+    // Current format: { savedAt, devices }. Entries older than the TTL
+    // are dropped so a stale device list is never presented as live.
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const cached = parsed as Partial<CachedDevices>;
+      if (
+        typeof cached.savedAt !== "number" ||
+        Date.now() - cached.savedAt > DEVICE_CACHE_TTL_MS ||
+        !Array.isArray(cached.devices)
+      ) {
+        return [];
+      }
+      return dedupeDevices(cached.devices as CastingDevice[]);
+    }
+    // Legacy format: a bare device array with no timestamp — untrusted.
+    return [];
   } catch {
     return [];
   }
 }
 
+/** Devices cached by the last discovery, if still inside the TTL. */
+export function getCachedCastingDevices(): CastingDevice[] {
+  return readCachedDevices();
+}
+
 function cacheDevices(devices: CastingDevice[]): void {
   try {
-    localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify(devices));
+    const payload: CachedDevices = { savedAt: Date.now(), devices };
+    localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Optional cache.
   }
@@ -154,13 +182,56 @@ export async function updateCastingPlayback(
   patch: Partial<Pick<CastingSession, "currentTime" | "volume" | "paused">>,
 ): Promise<CastingSession | null> {
   assertDesktopRuntime();
-  const current = getCastingSession();
-  if (!current) return null;
-  const updated = await invoke<CastingSession>("update_casting_playback", {
-    patch,
+  return enqueuePlaybackPatch(patch);
+}
+
+// Playback patches (seek/volume/pause) fire rapidly while scrubbing; they
+// are debounced into one trailing IPC call per 250 ms window, coalescing
+// the latest value of each field, instead of one IPC call per event.
+const PLAYBACK_PATCH_DEBOUNCE_MS = 250;
+
+type PlaybackPatch = Partial<
+  Pick<CastingSession, "currentTime" | "volume" | "paused">
+>;
+
+let pendingPatch: PlaybackPatch | null = null;
+let patchTimer: number | null = null;
+let patchQueue: Array<{
+  resolve: (value: CastingSession | null) => void;
+  reject: (error: unknown) => void;
+}> = [];
+
+function flushPlaybackPatch(): void {
+  patchTimer = null;
+  const patch = pendingPatch;
+  pendingPatch = null;
+  const waiters = patchQueue;
+  patchQueue = [];
+  if (!patch) {
+    for (const waiter of waiters) waiter.resolve(null);
+    return;
+  }
+  void invoke<CastingSession>("update_casting_playback", { patch })
+    .then((updated) => {
+      saveCastingSession(updated);
+      for (const waiter of waiters) waiter.resolve(updated);
+    })
+    .catch((error: unknown) => {
+      for (const waiter of waiters) waiter.reject(error);
+    });
+}
+
+function enqueuePlaybackPatch(
+  patch: PlaybackPatch,
+): Promise<CastingSession | null> {
+  if (!getCastingSession()) return Promise.resolve(null);
+  pendingPatch = { ...pendingPatch, ...patch };
+  const promise = new Promise<CastingSession | null>((resolve, reject) => {
+    patchQueue.push({ resolve, reject });
   });
-  saveCastingSession(updated);
-  return updated;
+  if (patchTimer !== null) window.clearTimeout(patchTimer);
+  patchTimer = window.setTimeout(flushPlaybackPatch, PLAYBACK_PATCH_DEBOUNCE_MS);
+  return promise;
 }
 
 export function getCastingSession(): CastingSession | null {

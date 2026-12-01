@@ -5,7 +5,65 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::State;
+
+// Title patterns compiled once and shared: these helpers run once per
+// library item and again per query candidate, so compiling them per call
+// was pure overhead. The one dynamic pattern (a per-year `\b<year>\b`
+// removal in `normalize_filename_title`) stays dynamic because the year
+// differs per item.
+static RELEASE_GROUP_RE: OnceLock<Regex> = OnceLock::new();
+static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+static RELEASE_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+static WHITESPACE_RE: OnceLock<Regex> = OnceLock::new();
+static TIMESTAMP_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+static QUALITY_MARKER_RE: OnceLock<Regex> = OnceLock::new();
+static CANONICAL_RELEASE_TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+fn release_group_re() -> &'static Regex {
+    RELEASE_GROUP_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[[^\]]*\]|\([^\)]*(1080p|720p|2160p|x264|x265|hevc|aac|web[- ]?dl|bluray)[^\)]*\)")
+            .expect("release group regex should compile")
+    })
+}
+
+fn year_re() -> &'static Regex {
+    YEAR_RE.get_or_init(|| {
+        Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("year regex should compile")
+    })
+}
+
+fn release_token_re() -> &'static Regex {
+    RELEASE_TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(480p|576p|720p|1080p|1440p|2160p|4k|8k|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|ddp5?|atmos|web\s?dl|webrip|bluray|brrip|dvdrip|hdrip|proper|repack|extended|remux|yts|rarbg|eztv|group)\b")
+            .expect("release token regex should compile")
+    })
+}
+
+fn whitespace_re() -> &'static Regex {
+    WHITESPACE_RE
+        .get_or_init(|| Regex::new(r"\s+").expect("space regex should compile"))
+}
+
+fn timestamp_only_re() -> &'static Regex {
+    TIMESTAMP_ONLY_RE
+        .get_or_init(|| Regex::new(r"^\d{8,14}$").expect("timestamp regex should compile"))
+}
+
+fn quality_marker_re() -> &'static Regex {
+    QUALITY_MARKER_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(480p|720p|1080p|2160p|x264|x265|webrip|bluray)\b")
+            .expect("quality marker regex should compile")
+    })
+}
+
+fn canonical_release_token_re() -> &'static Regex {
+    CANONICAL_RELEASE_TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(480p|576p|720p|1080p|1440p|2160p|4k|8k|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|web\s?dl|webrip|bluray|brrip|dvdrip|hdrip|proper|repack|extended|remux|group)\b")
+            .expect("release token regex should compile")
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceKind {
@@ -165,24 +223,13 @@ pub fn normalize_filename_title(filename: &str) -> String {
 
     let mut text = stem.replace(['.', '_'], " ");
     text = text.replace('-', " ");
-    text = Regex::new(
-        r"(?i)\[[^\]]*\]|\([^\)]*(1080p|720p|2160p|x264|x265|hevc|aac|web[- ]?dl|bluray)[^\)]*\)",
-    )
-    .expect("release group regex should compile")
-    .replace_all(&text, " ")
-    .to_string();
+    text = release_group_re().replace_all(&text, " ").to_string();
 
-    let year = Regex::new(r"\b(19\d{2}|20\d{2})\b")
-        .expect("year regex should compile")
+    let year = year_re()
         .captures(&text)
         .and_then(|captures| captures.get(1).map(|year| year.as_str().to_string()));
 
-    text = Regex::new(
-        r"(?i)\b(480p|576p|720p|1080p|1440p|2160p|4k|8k|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|ddp5?|atmos|web\s?dl|webrip|bluray|brrip|dvdrip|hdrip|proper|repack|extended|remux|yts|rarbg|eztv|group)\b",
-    )
-    .expect("release token regex should compile")
-    .replace_all(&text, " ")
-    .to_string();
+    text = release_token_re().replace_all(&text, " ").to_string();
 
     if let Some(ref year) = year {
         text = Regex::new(&format!(r"\b{}\b", regex::escape(year)))
@@ -191,8 +238,7 @@ pub fn normalize_filename_title(filename: &str) -> String {
             .to_string();
     }
 
-    text = Regex::new(r"\s+")
-        .expect("space regex should compile")
+    text = whitespace_re()
         .replace_all(text.trim(), " ")
         .trim_matches(|c: char| c == '-' || c == '.' || c.is_whitespace())
         .to_string();
@@ -1313,9 +1359,7 @@ fn looks_like_timestamp_only(value: &str) -> bool {
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .collect::<String>();
-    Regex::new(r"^\d{8,14}$")
-        .expect("timestamp regex should compile")
-        .is_match(&compact)
+    timestamp_only_re().is_match(&compact)
 }
 
 fn is_low_quality_title(value: &str) -> bool {
@@ -1324,9 +1368,7 @@ fn is_low_quality_title(value: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("unknown")
         || looks_like_timestamp_only(trimmed)
         || trimmed.contains('_')
-        || Regex::new(r"(?i)\b(480p|720p|1080p|2160p|x264|x265|webrip|bluray)\b")
-            .expect("quality marker regex should compile")
-            .is_match(trimmed)
+        || quality_marker_re().is_match(trimmed)
 }
 
 fn clean_title_for_display(value: &str) -> Option<String> {
@@ -1382,12 +1424,9 @@ fn strong_title_match(left: &str, right: &str) -> bool {
 }
 
 fn canonical_title(value: &str) -> String {
-    let without_release_tokens = Regex::new(
-        r"(?i)\b(480p|576p|720p|1080p|1440p|2160p|4k|8k|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|web\s?dl|webrip|bluray|brrip|dvdrip|hdrip|proper|repack|extended|remux|group)\b",
-    )
-    .expect("release token regex should compile")
-    .replace_all(value, " ")
-    .to_string();
+    let without_release_tokens = canonical_release_token_re()
+        .replace_all(value, " ")
+        .to_string();
 
     without_release_tokens
         .chars()

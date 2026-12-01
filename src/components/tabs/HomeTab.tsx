@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { JSX } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
+import { VirtuosoGrid } from "react-virtuoso";
 import { useAppStore, type MediaItem } from "../../store/appStore";
 import KodiHomeLayout from "../kodi/KodiHomeLayout";
 import {
@@ -14,9 +15,18 @@ import {
   buildLibraryPageRequest,
   hasMoreLibraryPages,
   LIBRARY_PAGE_SIZE,
-  mergeLibraryPage,
+  libraryItemKey,
+  libraryMergeStateFor,
+  MAX_AUTO_LOAD_PAGES,
+  mergeLibraryPageIncremental,
   shouldAutoLoadNextLibraryPage,
 } from "../../utils/libraryLoadPolicy";
+import {
+  clearPosterDataUrlCache,
+  getCachedPosterDataUrl,
+  getPosterDataUrl,
+  prefetchPosterDataUrls,
+} from "../../utils/posterDataUrlCache";
 import {
   canPlayMediaItem,
   isLibraryDisplayableMediaItem,
@@ -92,22 +102,44 @@ function MediaPosterImage({
   fallbackSize?: number;
 }): JSX.Element {
   const directSrc = resolveMediaImageSrc(path);
-  const [imageSrc, setImageSrc] = useState<string | undefined>(directSrc);
+  const isRemoteOrAsset = !path || /^(https?:|data:|asset:)/i.test(path);
+  const [imageSrc, setImageSrc] = useState<string | undefined>(() =>
+    isRemoteOrAsset
+      ? directSrc
+      : (getCachedPosterDataUrl(path as string) ?? undefined),
+  );
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let active = true;
     setFailed(false);
-    if (!path || /^(https?:|data:|asset:)/i.test(path)) {
+    if (isRemoteOrAsset) {
       setImageSrc(directSrc);
-      return () => { active = false; };
+      return () => {
+        active = false;
+      };
+    }
+    // Local posters resolve through the shared data-URL cache (one IPC
+    // call per distinct path). `convertFileSrc` is deliberately not used
+    // here: it only serves asset-protocol scope paths, so sidecar posters
+    // next to video files would render blank.
+    const cached = getCachedPosterDataUrl(path as string);
+    if (cached !== undefined) {
+      setImageSrc(cached);
+      return () => {
+        active = false;
+      };
     }
     setImageSrc(undefined);
-    void invoke<string>("get_poster_data_url", { path })
-      .then((value) => { if (active) setImageSrc(value); })
-      .catch(() => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [path, directSrc]);
+    void getPosterDataUrl(path as string).then((value) => {
+      if (!active) return;
+      if (value) setImageSrc(value);
+      else setFailed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [path, directSrc, isRemoteOrAsset]);
 
   if (!imageSrc || failed) {
     return (
@@ -135,11 +167,6 @@ function formatRuntime(minutes?: number): string {
   const hours = Math.floor(minutes / 60);
   const mins = Math.round(minutes % 60);
   return hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
-}
-
-function calculateWatchtimeHours(items: MediaItem[]): number {
-  const minutes = items.reduce((total, item) => total + (item.duration || 0), 0);
-  return Math.max(0, Math.round(minutes / 60));
 }
 
 function sortRecent(items: MediaItem[]): MediaItem[] {
@@ -173,9 +200,23 @@ export default function HomeTab(): JSX.Element {
   const [authoritativeCount, setAuthoritativeCount] = useState<number | null>(null);
   const [titleInitialFilter, setTitleInitialFilter] =
     useState<TitleInitialFilter>("all");
-  const [metadataCheckId, setMetadataCheckId] = useState<number | null>(null);
+  const [metadataCheckId, setMetadataCheckId] = useState<number | null | undefined>(null);
   const [libraryLoadError, setLibraryLoadError] = useState<string | null>(null);
   const libraryLoadGenerationRef = useRef(0);
+  // Auto-compile stops after MAX_AUTO_LOAD_PAGES pages past the first;
+  // the user pulls further pages with "Load Next".
+  const autoLoadPagesRef = useRef(0);
+  // One dedupe set for the whole load: incremental merge costs O(page)
+  // per page instead of rebuilding a set over all loaded items per page.
+  const mergeSeenRef = useRef<Set<string>>(new Set());
+  const [heroImageSrc, setHeroImageSrc] = useState<string | undefined>(undefined);
+  const [gridScrollParent, setGridScrollParent] = useState<HTMLElement | null>(null);
+
+  useEffect(() => {
+    setGridScrollParent(
+      document.querySelector<HTMLElement>(".cv-workspace-scroll"),
+    );
+  }, []);
 
   const requestMediaPage = useCallback(
     (offset: number) =>
@@ -230,6 +271,9 @@ export default function HomeTab(): JSX.Element {
     setLoading(true);
     setAutoLoadingLibrary(false);
     setLibraryLoadError(null);
+    autoLoadPagesRef.current = 0;
+    mergeSeenRef.current = new Set();
+    clearPosterDataUrlCache();
 
     try {
       const [items, exactCount] = await Promise.all([
@@ -240,6 +284,7 @@ export default function HomeTab(): JSX.Element {
 
       const hasMore = hasMoreLibraryPages(items);
       setMediaItems(items);
+      mergeSeenRef.current = libraryMergeStateFor(items);
       setLibraryOffset(items.length);
       setLibraryHasMore(hasMore);
       setAuthoritativeCount(exactCount);
@@ -274,18 +319,31 @@ export default function HomeTab(): JSX.Element {
   const loadMoreMedia = useCallback(
     async (automatic = false) => {
       if (loading || loadingMore || !libraryHasMore) return;
+      if (automatic && autoLoadPagesRef.current >= MAX_AUTO_LOAD_PAGES) {
+        setAutoLoadingLibrary(false);
+        return;
+      }
       const generation = libraryLoadGenerationRef.current;
       setLoadingMore(true);
       try {
         const items = await requestMediaPage(libraryOffset);
         if (generation !== libraryLoadGenerationRef.current) return;
-        const mergedItems = mergeLibraryPage(mediaItems, items);
+        const freshItems = mergeLibraryPageIncremental(
+          items,
+          mergeSeenRef.current,
+        );
+        const mergedItems = [...mediaItems, ...freshItems];
         const hasMore = hasMoreLibraryPages(items);
         setMediaItems(mergedItems);
         setLibraryOffset(libraryOffset + items.length);
         setLibraryHasMore(hasMore);
+        if (automatic) {
+          autoLoadPagesRef.current += 1;
+        }
         setAutoLoadingLibrary(
-          automatic && shouldAutoLoadNextLibraryPage(items),
+          automatic &&
+            autoLoadPagesRef.current < MAX_AUTO_LOAD_PAGES &&
+            shouldAutoLoadNextLibraryPage(items),
         );
         if (!hasMore) {
           await refreshAuthoritativeCount();
@@ -363,12 +421,49 @@ export default function HomeTab(): JSX.Element {
   }, [activeShelf, displayableMediaItems, searchQuery, titleInitialFilter, typeFilter]);
 
   const heroItem = selectedMedia || filteredItems[0] || null;
-  const heroImageSrc = heroItem
-    ? resolveMediaImageSrc(heroItem.backdrop_path || heroItem.poster_path)
-    : undefined;
-  const watchtimeHours = calculateWatchtimeHours(displayableMediaItems);
-  const verifiedCount = filteredItems.filter((item) => item.verified).length;
-  const movieCount = filteredItems.filter((item) => item.media_type === "movie").length;
+  const heroPath = heroItem?.backdrop_path || heroItem?.poster_path || null;
+
+  // Hero art resolves through the same cached data-URL path as cards:
+  // `convertFileSrc` only serves asset-scope paths, so a sidecar poster
+  // next to a video file would render a blank hero.
+  useEffect(() => {
+    let active = true;
+    setHeroImageSrc(undefined);
+    if (!heroPath) return () => {
+      active = false;
+    };
+    if (/^(https?:|data:|asset:)/i.test(heroPath)) {
+      setHeroImageSrc(resolveMediaImageSrc(heroPath));
+      return () => {
+        active = false;
+      };
+    }
+    void getPosterDataUrl(heroPath).then((value) => {
+      if (active && value) setHeroImageSrc(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, [heroPath]);
+
+  // One memoized pass over the loaded library instead of three O(n)
+  // filter/reduce passes on every render (including every keystroke).
+  const libraryStats = useMemo(() => {
+    let watchtimeMinutes = 0;
+    let verified = 0;
+    let movies = 0;
+    for (const item of displayableMediaItems) {
+      watchtimeMinutes += item.duration || 0;
+      if (item.verified) verified += 1;
+      if (item.media_type === "movie") movies += 1;
+    }
+    return {
+      watchtimeHours: Math.max(0, Math.round(watchtimeMinutes / 60)),
+      verifiedCount: verified,
+      movieCount: movies,
+    };
+  }, [displayableMediaItems]);
+  const { watchtimeHours, verifiedCount, movieCount } = libraryStats;
   const inventoryLabel = authoritativeCount === null ? "Unavailable" : authoritativeCount.toLocaleString();
 
   const handlePlay = async (item: MediaItem) => {
@@ -389,7 +484,8 @@ export default function HomeTab(): JSX.Element {
     try {
       await invoke("verify_media_item", { id: item.id });
       addStatusMessage(`Verification pulse complete: ${item.title}`);
-      await loadMedia();
+      // Patch the one item in place instead of reloading the whole library.
+      applyUpdatedMediaItem({ id: item.id, verified: true });
     } catch (error) {
       addStatusMessage(`Verification pulse failed: ${String(error)}`);
     }
@@ -413,6 +509,44 @@ export default function HomeTab(): JSX.Element {
       setMetadataCheckId(null);
     }
   };
+
+  // Visible-window poster prefetch: when the virtualized grid renders a
+  // new range, its posters resolve in one batched IPC call.
+  const handleGridRangeChanged = useCallback(
+    (range: { startIndex: number; endIndex: number }) => {
+      const visible = filteredItems.slice(range.startIndex, range.endIndex + 1);
+      void prefetchPosterDataUrls(
+        visible.map((item) => item.poster_path || item.backdrop_path),
+      );
+    },
+    [filteredItems],
+  );
+
+  // Virtualized card grid: only the visible window (plus overscan) mounts,
+  // instead of rendering the whole loaded library. With no page scroll
+  // parent found yet, the grid gets its own 70vh scroll region.
+  const cardGrid = (
+    <div style={gridScrollParent ? undefined : { height: "70vh" }}>
+      <VirtuosoGrid
+        key={gridScrollParent ? "page-scroll" : "own-scroll"}
+        data={filteredItems}
+        customScrollParent={gridScrollParent ?? undefined}
+        listClassName="cyber-grid"
+        overscan={240}
+        computeItemKey={(_, item) => libraryItemKey(item)}
+        rangeChanged={handleGridRangeChanged}
+        itemContent={(_, item) => (
+          <MediaCard
+            item={item}
+            checking={metadataCheckId === item.id}
+            onSelect={() => setSelectedMedia(item)}
+            onPlay={() => void handlePlay(item)}
+            onCheckMetadata={() => void handleCheckMetadata(item)}
+          />
+        )}
+      />
+    </div>
+  );
 
   if (currentTheme?.startsWith("kodi_")) return <KodiHomeLayout />;
 
@@ -531,11 +665,7 @@ export default function HomeTab(): JSX.Element {
               <p className="mt-2 text-sm text-cv-subtext">{libraryLoadError ? "No demo records are loaded when the backend is unavailable." : "Add media sources and scan to populate the holographic vault."}</p>
             </div>
           ) : libraryView === "card" ? (
-            <div className="cyber-grid">
-              {filteredItems.map((item, index) => (
-                <MediaCard key={`${item.id || item.title}-${index}`} item={item} checking={metadataCheckId === item.id} onSelect={() => setSelectedMedia(item)} onPlay={() => void handlePlay(item)} onCheckMetadata={() => void handleCheckMetadata(item)} />
-              ))}
-            </div>
+            cardGrid
           ) : (
             <div className="cyber-table">
               <div className="cyber-table-row with-metadata-action cyber-stat-label bg-cyan-300/[0.06]"><span>Title</span><span>Type</span><span>Year</span><span>Rating</span><span>Status</span><span>Metadata</span></div>
