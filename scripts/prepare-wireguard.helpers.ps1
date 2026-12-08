@@ -163,6 +163,23 @@ function Get-NormalizedSignerSubject {
     }
 }
 
+function Get-SubjectCommonName {
+    param($Subject)
+
+    if ([string]::IsNullOrWhiteSpace($Subject)) {
+        return $null
+    }
+
+    foreach ($part in ($Subject -split ',')) {
+        $trimmed = $part.Trim()
+        if ($trimmed -match '^(?i)CN=(.+)$') {
+            return $Matches[1].Trim()
+        }
+    }
+
+    return $null
+}
+
 function Test-OfficialWireGuardSignerSubject {
     param($SignatureLike)
 
@@ -175,7 +192,19 @@ function Test-OfficialWireGuardSignerSubject {
 
     $normalizedSubject = Get-NormalizedSignerSubject -SignerCertificate $signerCertificate
     if (-not [string]::IsNullOrWhiteSpace($normalizedSubject)) {
-        return $script:OfficialWireGuardSignerSubjects -contains $normalizedSubject.ToLowerInvariant()
+        if ($script:OfficialWireGuardSignerSubjects -contains $normalizedSubject.ToLowerInvariant()) {
+            return $true
+        }
+
+        # EV code-signing certificates carry extra jurisdiction attributes
+        # (state, country, business category, incorporation state/country), so the
+        # full distinguished name no longer equals the pinned short subjects. Accept
+        # when the subject's own common name is an official publisher; the common name
+        # is taken from the subject itself, never from a separately supplied identity,
+        # so a certificate issued to someone else stays rejected.
+        $commonName = Get-SubjectCommonName -Subject $normalizedSubject
+        return -not [string]::IsNullOrWhiteSpace($commonName) -and
+            ($script:OfficialWireGuardSignerNames -contains $commonName.ToLowerInvariant())
     }
 
     $publisherIdentity = if ($SignatureLike -and $SignatureLike.PSObject.Properties.Name -contains 'PublisherIdentity') {
