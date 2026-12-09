@@ -13,6 +13,30 @@ $script:OfficialWireGuardSignerSubjects = @(
     'cn=jason a. donenfeld'
 )
 
+function Get-SigntoolLeafPublisherIdentity {
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Output)
+
+    # signtool verify /v lists the signing certificate chain root-first and the
+    # signing (leaf) certificate last, before any timestamp chain. The publisher
+    # identity is that leaf's "Issued to" name; taking the first "Issued to" in
+    # the whole output returns the root CA instead and rejects genuine binaries.
+    $inSigningChain = $false
+    $leafPublisherIdentity = $null
+    foreach ($line in $Output) {
+        if ($line -match 'Signing Certificate Chain:') {
+            $inSigningChain = $true
+            continue
+        }
+        if ($inSigningChain -and ($line -match '^\s*Timestamp Verified by:' -or $line -match '^The signature is timestamped')) {
+            break
+        }
+        if ($inSigningChain -and $line -match '^\s*Issued to:\s*(.+)$') {
+            $leafPublisherIdentity = $Matches[1].Trim()
+        }
+    }
+    return $leafPublisherIdentity
+}
+
 function Get-CodeSignature {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -26,6 +50,7 @@ function Get-CodeSignature {
         }
     }
     catch {
+        Write-Host "Get-AuthenticodeSignature could not validate $Path ($($_.Exception.Message)); falling back to signtool.exe."
         $signatureToolCommand = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         $signatureToolPath = if ($signatureToolCommand) { $signatureToolCommand.Source } else { $null }
         if ([string]::IsNullOrWhiteSpace($signatureToolPath)) {
@@ -80,9 +105,8 @@ function Get-CodeSignature {
             }
         }
 
-        $issuedTo = ($output | Where-Object { $_ -match '^\s*Issued to:\s*(.+)$' } | Select-Object -First 1)
+        $publisherIdentity = Get-SigntoolLeafPublisherIdentity -Output $output
         $subjectLine = ($output | Where-Object { $_ -match '^\s*Subject:\s*(.+)$' } | Select-Object -First 1)
-        $publisherIdentity = if ($issuedTo -and $issuedTo -match '^\s*Issued to:\s*(.+)$') { $Matches[1].Trim() } else { $null }
         $subject = if ($subjectLine -and $subjectLine -match '^\s*Subject:\s*(.+)$') {
             $Matches[1].Trim()
         }
