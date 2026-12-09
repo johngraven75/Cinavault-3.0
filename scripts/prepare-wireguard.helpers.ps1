@@ -21,10 +21,12 @@ function Get-SigntoolLeafPublisherIdentity {
     # identity is that leaf's "Issued to" name; taking the first "Issued to" in
     # the whole output returns the root CA instead and rejects genuine binaries.
     $inSigningChain = $false
+    $sawSigningChain = $false
     $leafPublisherIdentity = $null
     foreach ($line in $Output) {
         if ($line -match 'Signing Certificate Chain:') {
             $inSigningChain = $true
+            $sawSigningChain = $true
             continue
         }
         if ($inSigningChain -and ($line -match '^\s*Timestamp Verified by:' -or $line -match '^The signature is timestamped')) {
@@ -34,7 +36,18 @@ function Get-SigntoolLeafPublisherIdentity {
             $leafPublisherIdentity = $Matches[1].Trim()
         }
     }
-    return $leafPublisherIdentity
+    if ($sawSigningChain) {
+        return $leafPublisherIdentity
+    }
+
+    # Output without a chain section names a single signer; use its first
+    # "Issued to" entry.
+    foreach ($line in $Output) {
+        if ($line -match '^\s*Issued to:\s*(.+)$') {
+            return $Matches[1].Trim()
+        }
+    }
+    return $null
 }
 
 function Get-CodeSignature {
@@ -50,7 +63,7 @@ function Get-CodeSignature {
         }
     }
     catch {
-        Write-Host "Get-AuthenticodeSignature could not validate $Path ($($_.Exception.Message)); falling back to signtool.exe."
+        Write-Verbose "Get-AuthenticodeSignature could not validate $Path ($($_.Exception.Message)); falling back to signtool.exe."
         $signatureToolCommand = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         $signatureToolPath = if ($signatureToolCommand) { $signatureToolCommand.Source } else { $null }
         if ([string]::IsNullOrWhiteSpace($signatureToolPath)) {
