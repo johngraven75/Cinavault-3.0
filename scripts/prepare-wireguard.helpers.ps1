@@ -50,6 +50,28 @@ function Get-SigntoolLeafPublisherIdentity {
     return $null
 }
 
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Get-FileHash is not available in every PowerShell session this script
+    # runs in (it was missing on a CI runner, failing the final step after the
+    # binary had already validated), so compute the digest with the framework.
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashBytes = $sha256.ComputeHash($stream)
+        }
+        finally {
+            $sha256.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+}
+
 function Get-CodeSignature {
     param([Parameter(Mandatory = $true)][string]$Path)
 
