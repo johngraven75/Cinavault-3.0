@@ -235,7 +235,9 @@ function Assert-AuthenticodeSignature {
     }
 
     if ($RequireOfficialWireGuardSigner -and -not (Test-OfficialWireGuardSignerSubject -SignatureLike $signature)) {
-        throw "$Label is Authenticode-signed but not by a trusted official WireGuard publisher. Status: $($signature.Status); signer: $signerSubject"
+        $normalizedSubject = Get-NormalizedSignerSubject -SignerCertificate $signature.SignerCertificate
+        $subjectCommonName = Get-SubjectCommonName -Subject $normalizedSubject
+        throw "$Label is Authenticode-signed but not by a trusted official WireGuard publisher. Status: $($signature.Status); signer: $signerSubject; normalized: $normalizedSubject; common name: $subjectCommonName"
     }
 
     return $signature
@@ -258,6 +260,7 @@ function Test-OfficialWireGuardBinary {
         return $true
     }
     catch {
+        Write-Host "WireGuard candidate rejected: $Path - $($_.Exception.Message)"
         return $false
     }
 }
