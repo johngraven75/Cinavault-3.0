@@ -173,7 +173,8 @@ $trustedSubject = Test-OfficialWireGuardSignerSubject -SignatureLike ([pscustomo
 $legacySubject = Test-OfficialWireGuardSignerSubject -SignatureLike ([pscustomobject]@{ Subject = 'CN=Jason A. Donenfeld' })
 $trustedFallback = Test-OfficialWireGuardSignerSubject -SignatureLike ([pscustomobject]@{ SimpleName = 'WireGuard LLC'; Subject = 'WireGuard LLC' })
 $mismatch = Test-OfficialWireGuardSignerSubject -SignatureLike ([pscustomobject]@{ SimpleName = 'WireGuard LLC'; Subject = 'CN=AAA Certificate Services, O=WireGuard LLC' })
-Write-Output "$trustedSubject,$legacySubject,$trustedFallback,$mismatch"
+$evSubject = Test-OfficialWireGuardSignerSubject -SignatureLike ([pscustomobject]@{ Subject = 'CN=WireGuard LLC, O=WireGuard LLC, S=Colorado, C=US, SERIALNUMBER=4227913, OID.2.5.4.15=Private Organization, OID.1.3.6.1.4.1.311.60.2.1.2=Ohio, OID.1.3.6.1.4.1.311.60.2.1.3=US' })
+Write-Output "$trustedSubject,$legacySubject,$trustedFallback,$mismatch,$evSubject"
 `,
     "utf8",
   );
@@ -183,7 +184,7 @@ Write-Output "$trustedSubject,$legacySubject,$trustedFallback,$mismatch"
       encoding: "utf8",
     }).trim();
 
-    assert.equal(output, "True,True,True,False");
+    assert.equal(output, "True,True,True,False,True");
   } finally {
     fs.rmSync(tempDirectory, { force: true, recursive: true });
   }

@@ -30,7 +30,7 @@ $destinationPath = [System.IO.Path]::GetFullPath($Destination)
 
 if (-not $ForceDownload -and (Test-OfficialWireGuardBinary -Path $destinationPath)) {
 
-    $existingHash = (Get-FileHash -LiteralPath $destinationPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $existingHash = Get-FileSha256 -Path $destinationPath
     
     Write-Host "Official WireGuard engine already prepared: $destinationPath"
     
@@ -110,7 +110,7 @@ try {
     
     if (-not (Test-OfficialWireGuardBinary -Path $destinationPath)) { throw 'The copied WireGuard executable failed final validation.' }
     
-    $hash = (Get-FileHash -LiteralPath $destinationPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-FileSha256 -Path $destinationPath
     
     Write-Host "Prepared official WireGuard engine: $destinationPath"
     

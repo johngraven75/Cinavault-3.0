@@ -13,6 +13,65 @@ $script:OfficialWireGuardSignerSubjects = @(
     'cn=jason a. donenfeld'
 )
 
+function Get-SigntoolLeafPublisherIdentity {
+    param([AllowEmptyCollection()][AllowEmptyString()][string[]]$Output)
+
+    # signtool verify /v lists the signing certificate chain root-first and the
+    # signing (leaf) certificate last, before any timestamp chain. The publisher
+    # identity is that leaf's "Issued to" name; taking the first "Issued to" in
+    # the whole output returns the root CA instead and rejects genuine binaries.
+    $inSigningChain = $false
+    $sawSigningChain = $false
+    $leafPublisherIdentity = $null
+    foreach ($line in $Output) {
+        if ($line -match 'Signing Certificate Chain:') {
+            $inSigningChain = $true
+            $sawSigningChain = $true
+            continue
+        }
+        if ($inSigningChain -and ($line -match '^\s*Timestamp Verified by:' -or $line -match '^The signature is timestamped')) {
+            break
+        }
+        if ($inSigningChain -and $line -match '^\s*Issued to:\s*(.+)$') {
+            $leafPublisherIdentity = $Matches[1].Trim()
+        }
+    }
+    if ($sawSigningChain) {
+        return $leafPublisherIdentity
+    }
+
+    # Output without a chain section names a single signer; use its first
+    # "Issued to" entry.
+    foreach ($line in $Output) {
+        if ($line -match '^\s*Issued to:\s*(.+)$') {
+            return $Matches[1].Trim()
+        }
+    }
+    return $null
+}
+
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Get-FileHash is not available in every PowerShell session this script
+    # runs in (it was missing on a CI runner, failing the final step after the
+    # binary had already validated), so compute the digest with the framework.
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hashBytes = $sha256.ComputeHash($stream)
+        }
+        finally {
+            $sha256.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+}
+
 function Get-CodeSignature {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -26,6 +85,7 @@ function Get-CodeSignature {
         }
     }
     catch {
+        Write-Verbose "Get-AuthenticodeSignature could not validate $Path ($($_.Exception.Message)); falling back to signtool.exe."
         $signatureToolCommand = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         $signatureToolPath = if ($signatureToolCommand) { $signatureToolCommand.Source } else { $null }
         if ([string]::IsNullOrWhiteSpace($signatureToolPath)) {
@@ -80,9 +140,8 @@ function Get-CodeSignature {
             }
         }
 
-        $issuedTo = ($output | Where-Object { $_ -match '^\s*Issued to:\s*(.+)$' } | Select-Object -First 1)
+        $publisherIdentity = Get-SigntoolLeafPublisherIdentity -Output $output
         $subjectLine = ($output | Where-Object { $_ -match '^\s*Subject:\s*(.+)$' } | Select-Object -First 1)
-        $publisherIdentity = if ($issuedTo -and $issuedTo -match '^\s*Issued to:\s*(.+)$') { $Matches[1].Trim() } else { $null }
         $subject = if ($subjectLine -and $subjectLine -match '^\s*Subject:\s*(.+)$') {
             $Matches[1].Trim()
         }
@@ -163,6 +222,23 @@ function Get-NormalizedSignerSubject {
     }
 }
 
+function Get-SubjectCommonName {
+    param($Subject)
+
+    if ([string]::IsNullOrWhiteSpace($Subject)) {
+        return $null
+    }
+
+    foreach ($part in ($Subject -split ',')) {
+        $trimmed = $part.Trim()
+        if ($trimmed -match '^(?i)CN=(.+)$') {
+            return $Matches[1].Trim()
+        }
+    }
+
+    return $null
+}
+
 function Test-OfficialWireGuardSignerSubject {
     param($SignatureLike)
 
@@ -175,7 +251,19 @@ function Test-OfficialWireGuardSignerSubject {
 
     $normalizedSubject = Get-NormalizedSignerSubject -SignerCertificate $signerCertificate
     if (-not [string]::IsNullOrWhiteSpace($normalizedSubject)) {
-        return $script:OfficialWireGuardSignerSubjects -contains $normalizedSubject.ToLowerInvariant()
+        if ($script:OfficialWireGuardSignerSubjects -contains $normalizedSubject.ToLowerInvariant()) {
+            return $true
+        }
+
+        # EV code-signing certificates carry extra jurisdiction attributes
+        # (state, country, business category, incorporation state/country), so the
+        # full distinguished name no longer equals the pinned short subjects. Accept
+        # when the subject's own common name is an official publisher; the common name
+        # is taken from the subject itself, never from a separately supplied identity,
+        # so a certificate issued to someone else stays rejected.
+        $commonName = Get-SubjectCommonName -Subject $normalizedSubject
+        return -not [string]::IsNullOrWhiteSpace($commonName) -and
+            ($script:OfficialWireGuardSignerNames -contains $commonName.ToLowerInvariant())
     }
 
     $publisherIdentity = if ($SignatureLike -and $SignatureLike.PSObject.Properties.Name -contains 'PublisherIdentity') {
@@ -206,7 +294,9 @@ function Assert-AuthenticodeSignature {
     }
 
     if ($RequireOfficialWireGuardSigner -and -not (Test-OfficialWireGuardSignerSubject -SignatureLike $signature)) {
-        throw "$Label is Authenticode-signed but not by a trusted official WireGuard publisher. Status: $($signature.Status); signer: $signerSubject"
+        $normalizedSubject = Get-NormalizedSignerSubject -SignerCertificate $signature.SignerCertificate
+        $subjectCommonName = Get-SubjectCommonName -Subject $normalizedSubject
+        throw "$Label is Authenticode-signed but not by a trusted official WireGuard publisher. Status: $($signature.Status); signer: $signerSubject; normalized: $normalizedSubject; common name: $subjectCommonName"
     }
 
     return $signature
@@ -229,6 +319,7 @@ function Test-OfficialWireGuardBinary {
         return $true
     }
     catch {
+        Write-Host "WireGuard candidate rejected: $Path - $($_.Exception.Message)"
         return $false
     }
 }
