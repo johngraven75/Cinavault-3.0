@@ -31,3 +31,15 @@ The server foundation is being introduced as a separate component; do not assume
 ## Baseline provenance
 
 The initial source baseline was copied from the `johngraven75/CinaVault-Premium` main branch at commit `a1f1d96`, excluding generated output, historical releases, logs, and release artifacts. See `docs/CINAVAULT_3_BASELINE.md` for the migration boundary and implementation rules.
+
+## Current status (2026-12-01)
+
+- **Version:** 3.0.0 (`package.json`). No GitHub release has been published
+  for this repository; builds are development builds from `main` and are
+  unsigned.
+- Merged to `main`: the library pagination and server-side search work
+  (PR #71) and the deferred-startup work (PR #73).
+- In progress: DLNA + Chromecast casting is implemented in open PR #75
+  and is awaiting green CI. The performance PR #69 is on hold pending a
+  SonarCloud quality-gate issue that needs the project owner's review.
+  An updated `SECURITY.md` is proposed in open PR #57.
