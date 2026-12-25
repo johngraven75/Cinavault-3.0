@@ -18,6 +18,10 @@ export interface CastingDevice {
   state?: CastingConnectionState;
   model?: string;
   lastSeen?: string;
+  /** AVTransport control URL from the DLNA device description, if discovered. */
+  controlUrl?: string;
+  /** RenderingControl control URL from the DLNA device description, if discovered. */
+  renderingControlUrl?: string;
 }
 
 export interface CastingSession {
